@@ -18,6 +18,9 @@ public static class RateLimits
     /// <summary>Login and registration: slows credential stuffing (PBKDF2 is deliberately expensive).</summary>
     public const string Auth = "auth";
 
+    /// <summary>Endpoints that send an email (registration, password reset): 5 per 10 minutes, so they cannot be used to flood an inbox or the SMTP quota.</summary>
+    public const string Email = "email";
+
     /// <summary>Unity-facing endpoints: handshake, stream connect, scene upload.</summary>
     public const string Ingest = "ingest";
 
@@ -35,6 +38,10 @@ public static class RateLimits
             options.AddPolicy(Auth, context => RateLimitPartition.GetFixedWindowLimiter(
                 ClientKey(context, trustForwardedHeaders),
                 _ => new FixedWindowRateLimiterOptions { PermitLimit = 10, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
+
+            options.AddPolicy(Email, context => RateLimitPartition.GetFixedWindowLimiter(
+                ClientKey(context, trustForwardedHeaders),
+                _ => new FixedWindowRateLimiterOptions { PermitLimit = 5, Window = TimeSpan.FromMinutes(10), QueueLimit = 0 }));
 
             options.AddPolicy(Ingest, context => RateLimitPartition.GetFixedWindowLimiter(
                 ClientKey(context, trustForwardedHeaders),

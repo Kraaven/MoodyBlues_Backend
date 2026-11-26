@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Builds and runs src/MoodyBlues.Backend only (tests are not part of the shipped image).
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS build
 WORKDIR /src
 
 # Copy just the csproj first so `dotnet restore` is cached unless dependencies change.
@@ -10,7 +10,7 @@ RUN dotnet restore src/MoodyBlues.Backend/MoodyBlues.Backend.csproj
 COPY src/MoodyBlues.Backend/ src/MoodyBlues.Backend/
 RUN dotnet publish src/MoodyBlues.Backend/MoodyBlues.Backend.csproj -c Release -o /app --no-restore
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
+FROM mcr.microsoft.com/dotnet/aspnet:11.0 AS runtime
 WORKDIR /app
 COPY --from=build /app .
 

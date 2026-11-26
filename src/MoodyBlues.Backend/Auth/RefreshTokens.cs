@@ -88,6 +88,15 @@ public static class RefreshTokens
         if (token is not null) await RevokeFamilyAsync(db, token.FamilyId, DateTime.UtcNow);
     }
 
+    /// <summary>Signs a user out everywhere: revokes every live refresh token (after a password reset).</summary>
+    public static async Task RevokeAllAsync(MoodyBluesDbContext db, Guid userId)
+    {
+        DateTime now = DateTime.UtcNow;
+        List<RefreshToken> live = await db.RefreshTokens.Where(t => t.UserId == userId && t.RevokedAtUtc == null).ToListAsync();
+        foreach (RefreshToken t in live) t.RevokedAtUtc = now;
+        await db.SaveChangesAsync();
+    }
+
     private static async Task RevokeFamilyAsync(MoodyBluesDbContext db, Guid familyId, DateTime now)
     {
         List<RefreshToken> family = await db.RefreshTokens.Where(t => t.FamilyId == familyId && t.RevokedAtUtc == null).ToListAsync();

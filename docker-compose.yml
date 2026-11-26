@@ -50,6 +50,13 @@ services:
       # The proxy sets X-Forwarded-For; trust it so rate limits apply per real client IP.
       # Safe only because this container is reachable solely through the proxy.
       MOODYBLUES_TRUST_FORWARDED_HEADERS: "true"
+      # Verification email (README "Email"). Empty = off: without SMTP_HOST, codes go to the log.
+      MOODYBLUES_SMTP_HOST: "${MOODYBLUES_SMTP_HOST:-}"
+      MOODYBLUES_SMTP_PORT: "${MOODYBLUES_SMTP_PORT:-}"
+      MOODYBLUES_SMTP_USER: "${MOODYBLUES_SMTP_USER:-}"
+      MOODYBLUES_SMTP_PASSWORD: "${MOODYBLUES_SMTP_PASSWORD:-}"
+      MOODYBLUES_SMTP_FROM: "${MOODYBLUES_SMTP_FROM:-}"
+      MOODYBLUES_SMTP_SECURITY: "${MOODYBLUES_SMTP_SECURITY:-}"
     volumes:
       - moodyblues-scenes:/app/data/scenes
       - moodyblues-sessions:/app/data/sessions

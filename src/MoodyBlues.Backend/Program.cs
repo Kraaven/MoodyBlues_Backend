@@ -12,6 +12,7 @@ using MoodyBlues.Backend.Common;
 using MoodyBlues.Backend.Compiler;
 using MoodyBlues.Backend.Config;
 using MoodyBlues.Backend.Data;
+using MoodyBlues.Backend.Email;
 using MoodyBlues.Backend.Ingest;
 using MoodyBlues.Backend.Logging;
 using MoodyBlues.Backend.Projects;
@@ -36,6 +37,11 @@ if (config.CorsOrigins.Contains("*"))
     throw new InvalidOperationException("MOODYBLUES_CORS_ORIGIN cannot be '*': the dashboard sends credentials. List the dashboard's origins.");
 }
 
+if (!config.SmtpEnabled)
+{
+    ConsoleLog.Warn("MOODYBLUES_SMTP_HOST is not set; verification and password-reset emails are written to this log instead of being sent. Set it before deploying.");
+}
+
 var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.UseUrls($"http://{config.Host}:{config.Port}");
 
@@ -48,6 +54,18 @@ builder.Services.AddSingleton<CompileWorkSignal>();
 builder.Services.AddSingleton<StreamServer>();
 builder.Services.AddSingleton<JwtTokenService>();
 builder.Services.AddSingleton<IngestKeyProtector>();
+builder.Services.AddSingleton<EmailQueue>();
+builder.Services.AddSingleton<AccountExistsThrottle>();
+if (config.SmtpEnabled)
+{
+    builder.Services.AddSingleton<IEmailSender, SmtpEmailSender>();
+}
+else
+{
+    builder.Services.AddSingleton<IEmailSender, ConsoleEmailSender>();
+}
+
+builder.Services.AddHostedService<EmailDispatchService>();
 builder.Services.AddScoped<IGltfOptimizer, NodeGltfOptimizer>();
 builder.Services.AddHostedService<SceneProcessingWorker>();
 builder.Services.AddHostedService<CompileWorker>();

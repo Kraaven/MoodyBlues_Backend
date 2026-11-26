@@ -114,12 +114,32 @@ public sealed class ServerConfig
     /// </summary>
     public bool TrustForwardedHeaders { get; init; }
 
+    // ---- Email -------------------------------------------------------------------------------
+
+    /// <summary>SMTP server for verification and password-reset emails. Unset: the codes are written to the console log instead.</summary>
+    public string? SmtpHost { get; init; }
+
+    public int SmtpPort { get; init; } = 587;
+
+    public string? SmtpUser { get; init; }
+
+    public string? SmtpPassword { get; init; }
+
+    /// <summary>The From header, for example <c>MoodyBlues &lt;no-reply@example.com&gt;</c>. Defaults to no-reply at <see cref="PublicHost"/>.</summary>
+    public string? SmtpFrom { get; init; }
+
+    /// <summary>"starttls" (port 587), "ssl" (implicit TLS, port 465) or "none".</summary>
+    public string SmtpSecurity { get; init; } = "starttls";
+
+    public bool SmtpEnabled => !string.IsNullOrEmpty(SmtpHost);
+
     /// <summary>Marks the dashboard cookies Secure (HTTPS only). On whenever <see cref="PublicScheme"/> is https.</summary>
     public bool CookieSecure => IsHttps;
 
     public static ServerConfig FromEnvironment()
     {
-        string? Env(string name) => Environment.GetEnvironmentVariable(name);
+        // An empty value counts as unset: docker-compose passes unset optional variables through as "".
+        string? Env(string name) => Environment.GetEnvironmentVariable(name) is { Length: > 0 } value ? value : null;
 
         return new ServerConfig
         {
@@ -149,6 +169,12 @@ public sealed class ServerConfig
             AccessTokenLifetime = TimeSpan.FromMinutes(Math.Clamp(TryParseInt(Env("MOODYBLUES_ACCESS_TOKEN_MINUTES"), 15), 1, 24 * 60)),
             RefreshTokenLifetime = TimeSpan.FromDays(Math.Clamp(TryParseInt(Env("MOODYBLUES_REFRESH_TOKEN_DAYS"), 14), 1, 365)),
             TrustForwardedHeaders = Env("MOODYBLUES_TRUST_FORWARDED_HEADERS") is "1" or "true" or "True",
+            SmtpHost = Env("MOODYBLUES_SMTP_HOST"),
+            SmtpPort = TryParseInt(Env("MOODYBLUES_SMTP_PORT"), 587),
+            SmtpUser = Env("MOODYBLUES_SMTP_USER"),
+            SmtpPassword = Env("MOODYBLUES_SMTP_PASSWORD"),
+            SmtpFrom = Env("MOODYBLUES_SMTP_FROM"),
+            SmtpSecurity = (Env("MOODYBLUES_SMTP_SECURITY") ?? "starttls").ToLowerInvariant(),
             CookieSameSite = Env("MOODYBLUES_COOKIE_SAMESITE")
                 ?? (string.Equals(Env("MOODYBLUES_PUBLIC_SCHEME"), "https", StringComparison.OrdinalIgnoreCase) ? "None" : "Lax"),
         };

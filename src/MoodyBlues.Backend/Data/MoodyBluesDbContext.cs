@@ -22,6 +22,8 @@ public sealed class MoodyBluesDbContext(DbContextOptions<MoodyBluesDbContext> op
 
     public DbSet<AuditEvent> AuditEvents => Set<AuditEvent>();
 
+    public DbSet<EmailCode> EmailCodes => Set<EmailCode>();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.Entity<Scene>(entity =>
@@ -85,6 +87,15 @@ public sealed class MoodyBluesDbContext(DbContextOptions<MoodyBluesDbContext> op
             entity.Property(e => e.Action).HasMaxLength(64);
             entity.Property(e => e.Target).HasMaxLength(512);
             entity.Property(e => e.Detail).HasMaxLength(2048);
+        });
+
+        modelBuilder.Entity<EmailCode>(entity =>
+        {
+            entity.HasKey(c => c.Id);
+            entity.HasIndex(c => new { c.Email, c.Purpose });
+            entity.Property(c => c.Email).HasMaxLength(320);
+            entity.Property(c => c.Purpose).HasConversion<string>().HasMaxLength(16);
+            entity.Property(c => c.CodeHash).HasMaxLength(64);
         });
     }
 }

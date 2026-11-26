@@ -1,6 +1,6 @@
 # MoodyBlues Backend
 
-The server side of MoodyBlues, an ASP.NET Core (.NET 10) app backed by Postgres. It:
+The server side of MoodyBlues, an ASP.NET Core (.NET 11) app backed by Postgres. It:
 
 - receives recordings from Unity games: the handshake, the scene check, scene uploads, and the
   binary event stream (`/stream`, a WebSocket);
@@ -15,7 +15,7 @@ the code is right.
 
 ## Requirements
 
-- [.NET 10 SDK](https://dotnet.microsoft.com/download), for `dotnet build` and `dotnet test`
+- [.NET 11 SDK](https://dotnet.microsoft.com/download), for `dotnet build` and `dotnet test`
 - Docker with Docker Compose, for running the deployed stack
 
 ## Build and test
@@ -149,6 +149,11 @@ Everything is optional except where a deployment needs it (see `.env` above).
 | `MOODYBLUES_ACCESS_TOKEN_MINUTES` | `15` | Lifetime of the `mb_access` cookie |
 | `MOODYBLUES_REFRESH_TOKEN_DAYS` | `14` | Lifetime of the `mb_refresh` cookie; each refresh issues a new one |
 | `MOODYBLUES_COOKIE_SAMESITE` | `None` over https, `Lax` over http | SameSite of both cookies: `None`, `Lax` or `Strict`. `None` on plain http falls back to `Lax` (browsers reject it) |
+| `MOODYBLUES_SMTP_HOST` | unset | SMTP server for verification and reset emails. Unset: the emails (with their codes) are written to the server log instead |
+| `MOODYBLUES_SMTP_PORT` | `587` | SMTP port |
+| `MOODYBLUES_SMTP_USER`, `MOODYBLUES_SMTP_PASSWORD` | unset | SMTP credentials (no login when the user is unset) |
+| `MOODYBLUES_SMTP_FROM` | `MoodyBlues <no-reply@PUBLIC_HOST>` | From header, for example `MoodyBlues <no-reply@example.com>` |
+| `MOODYBLUES_SMTP_SECURITY` | `starttls` | `starttls`, `ssl` (implicit TLS, usually port 465) or `none` |
 | `MOODYBLUES_TRUST_FORWARDED_HEADERS` | off | Trust `X-Forwarded-*` and `CF-Connecting-IP` (proxy deployments only) |
 | `MOODYBLUES_STREAM_INACTIVITY_TIMEOUT_SECONDS` | `30` | Close a `/stream` connection that delivers no valid message for this long |
 | `MOODYBLUES_STREAM_HEARTBEAT_SECONDS` | `10` | Interval of the server's KeepAlive on `/stream` |
@@ -299,7 +304,31 @@ Every `/api` route needs a signed-in user (below) and checks that the caller own
 project. Another user's data returns 404, so its existence isn't revealed. Enums are sent as
 names, for example `"Ready"`.
 
+### Email
+
+Verification emails need an SMTP server. Set `MOODYBLUES_SMTP_HOST` (and port, user, password, from, security: see the
+configuration table). Without it the server writes each email, code included, to its log with a
+startup warning, which is enough for development and a first deployment: read the code from
+`docker compose logs backend`.
+
+Gmail example (a Gmail account allows about 500 messages a day):
+
+```
+MOODYBLUES_SMTP_HOST=smtp.gmail.com
+MOODYBLUES_SMTP_PORT=587
+MOODYBLUES_SMTP_SECURITY=starttls
+MOODYBLUES_SMTP_USER=you@gmail.com
+MOODYBLUES_SMTP_PASSWORD=<a Google App Password>
+MOODYBLUES_SMTP_FROM="MoodyBlues <you@gmail.com>"
+```
+
+The password must be a Google App Password (the account needs 2-Step Verification), not the
+account password. Keep the From address the same as the Gmail address: Gmail rewrites a different one.
+
 ### Dashboard sign-in
+
+Accounts are created and recovered with emailed codes and sign in with email and password; both end in
+the same two cookies.
 
 - **Cookies.** Sign-in and registration set two httpOnly cookies (Secure over https):
   - `mb_access`, path `/`: a JWT, 15 minutes by default;
@@ -319,11 +348,17 @@ names, for example `"Ready"`.
   cookies and need `None` (the https default). Safari, and Firefox in strict mode, block
   third-party cookies, so there sign-in will not stick. Host the dashboard on a subdomain of the
   API's site to avoid that.
+- **Email codes.** Registration and password reset use a 6-digit code, valid 10 minutes, dead
+  after 5 wrong guesses, replaced by a newer one, and not re-sent within 60 s of the last (the
+  client still gets the same 202). Only an HMAC of the code is stored, keyed from
+  `MOODYBLUES_JWT_SECRET`. A registration holds the chosen password's hash until the code is
+  entered, so no account exists before the address is proven. Emails are queued and sent by a
+  background service, so a slow or failing SMTP server never slows or fails a request.
 - **Passwords.** PBKDF2-SHA256 with 600,000 iterations.
 - **No account probing.** A failed sign-in always says "Wrong email or password." and takes as
-  long as a real check. Registering a taken email returns the same generic 400 as any other
-  refused registration. A successful registration still shows the address was free; closing
-  that needs email verification, which there is none of yet.
+  long as a real check. Registering and asking for a password reset always answer 202 with the
+  same body, whether or not the address has an account; the email (sent in the background, so
+  timing does not differ either) is what tells the owner.
 - **Headers.** Every API response carries `Content-Security-Policy: default-src 'none';
   frame-ancestors 'none'; base-uri 'none'`, `X-Content-Type-Options: nosniff`,
   `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy:
@@ -331,7 +366,11 @@ names, for example `"Ready"`.
 
 | Route | Purpose |
 |---|---|
-| `POST /auth/register`, `POST /auth/login` | Create an account / sign in; sets the cookies and returns `{ userId, email }` |
+| `POST /auth/register` | `{ email, password }`. Emails a 6-digit code; no account exists yet. Always 202 `{ email, resendAfterSeconds: 60 }` (400 only for an invalid email or a password outside 8 to 1024 characters). An address that already has an account gets an "account exists" email instead of a code. Rate limited: 5 per 10 minutes per client |
+| `POST /auth/register/verify` | `{ email, code }`. Creates the account and signs in: sets the cookies and returns `{ userId, email }`. 400 `That code is wrong or has expired. Request a new one.` otherwise |
+| `POST /auth/login` | `{ email, password }`: sign in; sets the cookies and returns `{ userId, email }`. 401 for a wrong password or an unknown email |
+| `POST /auth/password/forgot` | `{ email }`. Emails a reset code if the account exists. Always 202 `{ email, resendAfterSeconds: 60 }`. Same rate limit as register |
+| `POST /auth/password/reset` | `{ email, code, newPassword }`. Sets the password, signs every other browser out (all refresh tokens are revoked), signs this one in and returns `{ userId, email }`. 400 with the message above for a wrong code, or for a bad password length |
 | `POST /auth/refresh` | New cookie pair from `mb_refresh`; 401 if it is missing, expired or revoked. Returns `{ userId, email }` |
 | `POST /auth/logout` | Revokes the refresh token and clears both cookies (204) |
 | `GET /auth/me` | The signed-in user: `{ userId, email }` |
@@ -507,9 +546,10 @@ src/MoodyBlues.Backend/
   Data/                      EF Core entities and context (User, Project, Scene, SceneRevision,
                              Session, refresh tokens, audit events), IngestAccess (key lookup,
                              connection string), IngestKeyProtector, StorageQuota, AuditLog
-  Migrations/                the EF Core migrations (Initial, SessionSharing, OptimizedGzipSize, SessionReplayDecodedSize), applied at startup
-  Auth/                      registration, login, refresh tokens, cookies and CSRF check, JWT,
-                             password hashing
+  Migrations/                the EF Core migrations (Initial, SessionSharing, OptimizedGzipSize, SessionReplayDecodedSize, EmailVerificationCodes, ...), applied at startup
+  Auth/                      registration, login, email codes, refresh
+                             tokens, cookies and CSRF check, JWT, password hashing
+  Email/                     email queue and background sender (SMTP, or the console log), templates
   Projects/                  /api/projects; ProjectAccess (the "project owned by the caller,
                              else 404" check shared by project, scene and session routes)
   Ingest/                    /connection, /handshake, /scenes/check, /stream; IngestScenes (request
