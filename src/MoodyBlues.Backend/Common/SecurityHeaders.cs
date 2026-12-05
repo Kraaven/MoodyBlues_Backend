@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
 using MoodyBlues.Backend.Config;
 
 namespace MoodyBlues.Backend.Common;
@@ -15,18 +16,22 @@ public static class SecurityHeaders
     {
         app.Use(async (context, next) =>
         {
-            var headers = context.Response.Headers;
-            headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
-            headers["X-Content-Type-Options"] = "nosniff";
-            headers["X-Frame-Options"] = "DENY";
-            headers["Referrer-Policy"] = "no-referrer";
-            headers["Cross-Origin-Opener-Policy"] = "same-origin";
-            if (config.IsHttps)
-            {
-                headers["Strict-Transport-Security"] = "max-age=31536000";
-            }
-
+            Apply(context.Response.Headers, config);
             await next();
         });
+    }
+
+    /// <summary>Sets the headers on a response. Public so the exact values can be tested.</summary>
+    public static void Apply(IHeaderDictionary headers, ServerConfig config)
+    {
+        headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
+        headers["X-Content-Type-Options"] = "nosniff";
+        headers["X-Frame-Options"] = "DENY";
+        headers["Referrer-Policy"] = "no-referrer";
+        headers["Cross-Origin-Opener-Policy"] = "same-origin";
+        if (config.IsHttps)
+        {
+            headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains";
+        }
     }
 }

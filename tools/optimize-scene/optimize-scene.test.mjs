@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { Document } from '@gltf-transform/core';
 import { KHR_DF_MODEL_UASTC, KHR_DF_TRANSFER_LINEAR, read } from 'ktx-parse';
 import sharp from 'sharp';
-import { MoodyBluesScene, createOptimizerIO, optimizeDocument } from './optimize-scene.mjs';
+import { MoodyBluesScene, assertSelfContainedGlb, createOptimizerIO, optimizeDocument } from './optimize-scene.mjs';
 
 // KTX2 spec, UASTC data format descriptor: channel 0 is RGB, channel 3 is RGBA.
 const KHR_DF_CHANNEL_UASTC_RGBA = 3;
@@ -137,4 +137,38 @@ test('lightmap texture is KTX2 UASTC, linear, with alpha', { skip: !hasKtx && 'k
 
   const ext = out.json.extensions.MOODYBLUES_scene;
   assert.ok(out.json.textures[ext.lightmaps[0].texture].extensions.KHR_texture_basisu, 'texture def uses basisu');
+});
+
+/** A minimal GLB whose JSON chunk is the given object (no binary chunk). */
+function glbWithJson(json) {
+  const text = Buffer.from(JSON.stringify(json));
+  const padded = Buffer.concat([text, Buffer.alloc((4 - (text.length % 4)) % 4, 0x20)]);
+  const header = Buffer.alloc(20);
+  header.writeUInt32LE(0x46546c67, 0);
+  header.writeUInt32LE(2, 4);
+  header.writeUInt32LE(20 + padded.length, 8);
+  header.writeUInt32LE(padded.length, 12);
+  header.writeUInt32LE(0x4e4f534a, 16);
+  return new Uint8Array(Buffer.concat([header, padded]));
+}
+
+test('GLBs with external buffer or image URIs are refused, data: URIs pass', async () => {
+  const asset = { version: '2.0' };
+  const dataUri = 'data:application/octet-stream;base64,AAAA';
+  assertSelfContainedGlb(glbWithJson({ asset, buffers: [{ byteLength: 3, uri: dataUri }], images: [{ uri: 'data:image/png;base64,AAAA' }] }));
+  assertSelfContainedGlb(glbWithJson({ asset, buffers: [{ byteLength: 3 }] }));
+
+  for (const uri of ['/proc/self/environ', '../secret.bin', 'file:///etc/passwd', 'https://example.com/x.png', '']) {
+    assert.throws(() => assertSelfContainedGlb(glbWithJson({ asset, buffers: [{ byteLength: 3, uri }] })), /self-contained/, `buffer ${uri}`);
+    assert.throws(() => assertSelfContainedGlb(glbWithJson({ asset, images: [{ uri }] })), /self-contained/, `image ${uri}`);
+  }
+
+  assert.throws(() => assertSelfContainedGlb(new Uint8Array(8)), /not a GLB/);
+  assert.throws(() => assertSelfContainedGlb(glbWithJson({ asset, buffers: 'x' })), /not an array/);
+});
+
+test('readBinary does not resolve external resources either', async () => {
+  const io = await createOptimizerIO();
+  const glb = glbWithJson({ asset: { version: '2.0' }, buffers: [{ byteLength: 3, uri: '/proc/self/environ' }] });
+  await assert.rejects(() => io.readBinary(glb), /external buffers/);
 });

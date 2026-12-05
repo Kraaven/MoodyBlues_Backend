@@ -21,11 +21,11 @@ public static partial class TestEmails
     public static string TakeCode(EmailQueue queue)
     {
         EmailMessage message = Assert.Single(Drain(queue));
-        Match match = SixDigits().Match(message.TextBody);
-        Assert.True(match.Success, "The email has no 6-digit code.");
+        Match match = EightDigits().Match(message.TextBody);
+        Assert.True(match.Success, "The email has no 8-digit code.");
         return match.Value;
     }
 
-    [GeneratedRegex(@"\b\d{6}\b")]
-    private static partial Regex SixDigits();
+    [GeneratedRegex(@"\b\d{8}\b")]
+    private static partial Regex EightDigits();
 }

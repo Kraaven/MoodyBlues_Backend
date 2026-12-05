@@ -129,4 +129,55 @@ public sealed class Session
     /// project's template when the session first becomes public; null until then, or when the template had none.
     /// </summary>
     public string? ShareSettingsJson { get; set; }
+
+    /// <summary>When the public link stops working. Null: never. An expired link answers 404 like a disabled one; <see cref="IsPublic"/> stays as the owner set it.</summary>
+    public DateTime? ShareExpiresAtUtc { get; set; }
+
+    /// <summary>The owner's "Keep": a pinned session is never deleted by the retention job.</summary>
+    public bool Pinned { get; set; }
+
+    /// <summary>When the owner was emailed that this session is about to be deleted by retention; null until then. Makes the warning go out once.</summary>
+    public DateTime? RetentionWarnedAtUtc { get; set; }
+
+    /// <summary>Whether the share link also serves the session's timeline notes.</summary>
+    public bool ShareIncludeNotes { get; set; }
+
+    /// <summary>Whether the share link may be shown in an iframe (the frontend's /embed route refuses when false).</summary>
+    public bool ShareAllowEmbed { get; set; }
+
+    /// <summary>The game's build version as the client reported it at handshake (at most <see cref="SessionMetadata.MaxTextLength"/> characters).</summary>
+    public string? BuildVersion { get; set; }
+
+    /// <summary>The runtime platform the client reported (e.g. WindowsPlayer).</summary>
+    public string? Platform { get; set; }
+
+    public string? UnityVersion { get; set; }
+
+    /// <summary>A free label the game set from code.</summary>
+    public string? Label { get; set; }
+
+    /// <summary>Developer tags set from game code: lowercase, trimmed, distinct, at most <see cref="SessionMetadata.MaxTags"/>.</summary>
+    public string[] Tags { get; set; } = [];
+
+    /// <summary>True from the moment the session finished building until the owner was told (see <see cref="Compiler.ReplayNotifications"/>).</summary>
+    public bool NotificationPending { get; set; }
+}
+
+/// <summary>A note an owner pinned to a moment of a session's replay.</summary>
+public sealed class Note
+{
+    public required Guid Id { get; set; }
+
+    public required Guid SessionId { get; set; }
+
+    public required Guid AuthorUserId { get; set; }
+
+    /// <summary>Replay time the note is attached to, in seconds.</summary>
+    public double TimeSec { get; set; }
+
+    public required string Text { get; set; }
+
+    public DateTime CreatedAtUtc { get; set; }
+
+    public DateTime UpdatedAtUtc { get; set; }
 }

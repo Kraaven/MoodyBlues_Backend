@@ -8,7 +8,7 @@ namespace MoodyBlues.Backend.Ingest;
 
 /// <summary>
 /// What the handshake and <c>POST /scenes/check</c> have in common: validating the scene reference
-/// a Unity client sends, and answering whether that scene version still has to be uploaded.
+/// a Unity client sends. <see cref="CheckAsync"/> answers whether that scene version still has to be uploaded.
 /// </summary>
 public static class IngestScenes
 {
@@ -41,7 +41,7 @@ public static class IngestScenes
         return (required, required ? BuildUploadUrl(config, sceneId, sceneHash) : null);
     }
 
-    /// <summary>The upload URL handed to the client. The project comes from the ingest key, so it is not in the URL.</summary>
+    /// <summary>The upload URL handed to the client. The project comes from the upload key, so it is not in the URL.</summary>
     public static string BuildUploadUrl(ServerConfig config, string sceneId, string sceneHash) =>
         $"{(config.IsHttps ? "https" : "http")}://{config.PublicHostAndPort()}/scenes/{sceneId}?sceneHash={sceneHash}";
 }

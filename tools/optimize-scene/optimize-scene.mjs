@@ -445,6 +445,38 @@ export async function createOptimizerIO() {
     .registerDependencies({ 'meshopt.decoder': MeshoptDecoder, 'meshopt.encoder': MeshoptEncoder });
 }
 
+const GLB_MAGIC = 0x46546c67; // "glTF"
+const GLB_JSON_CHUNK = 0x4e4f534a; // "JSON"
+const MAX_JSON_CHUNK_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Throws unless the GLB is self-contained: every `buffers[].uri` and `images[].uri` in its JSON chunk
+ * must be a `data:` URI. A loader that resolves any other URI reads that file from disk (an absolute
+ * path such as /proc/self/environ works) and embeds it in the output. The backend rejects such uploads
+ * too (Scenes/GlbExternalReferences.cs); this is the second lock, and the file is parsed from its bytes
+ * with `readBinary`, which never resolves external resources.
+ */
+export function assertSelfContainedGlb(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes.byteLength < 20 || view.getUint32(0, true) !== GLB_MAGIC) throw new Error('not a GLB file.');
+  const length = view.getUint32(12, true);
+  if (view.getUint32(16, true) !== GLB_JSON_CHUNK || length === 0 || length > MAX_JSON_CHUNK_BYTES || 20 + length > bytes.byteLength) {
+    throw new Error('the GLB has no readable JSON chunk.');
+  }
+
+  const json = JSON.parse(new TextDecoder().decode(bytes.subarray(20, 20 + length)));
+  for (const collection of ['buffers', 'images']) {
+    const items = json?.[collection];
+    if (items === undefined) continue;
+    if (!Array.isArray(items)) throw new Error(`the GLB's ${collection} is not an array.`);
+    for (const item of items) {
+      if (item && typeof item === 'object' && 'uri' in item && !(typeof item.uri === 'string' && item.uri.startsWith('data:'))) {
+        throw new Error(`the GLB references an external file in ${collection}[].uri; scenes must be self-contained.`);
+      }
+    }
+  }
+}
+
 async function main() {
   const [input, output] = process.argv.slice(2);
   if (!input || !output) {
@@ -452,7 +484,9 @@ async function main() {
   }
 
   const io = await createOptimizerIO();
-  const document = await io.read(input);
+  const bytes = new Uint8Array(await readFile(input));
+  assertSelfContainedGlb(bytes);
+  const document = await io.readBinary(bytes);
   log(`read ${input}: ${document.getRoot().listNodes().length} nodes, ${document.getRoot().listTextures().length} textures.`);
 
   await optimizeDocument(document);

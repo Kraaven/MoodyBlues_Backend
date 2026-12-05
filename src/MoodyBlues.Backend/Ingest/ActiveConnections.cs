@@ -24,6 +24,9 @@ public sealed class ActiveConnections
         return new Registration(this, sessionId, handle);
     }
 
+    /// <summary>How many sessions have at least one open connection right now: the recordings live at this moment.</summary>
+    public int OpenSessionCount => _open.Count;
+
     public bool IsOpen(Guid sessionId) => _open.TryGetValue(sessionId, out var set) && !set.IsEmpty;
 
     /// <summary>Closes every open connection of these sessions. Returns how many were closed.</summary>

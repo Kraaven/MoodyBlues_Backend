@@ -11,7 +11,7 @@ namespace MoodyBlues.Backend.Sessions;
 
 /// <summary>
 /// Anonymous, read-only access to a session its owner made public. The unguessable token is the
-/// only credential; an unknown, malformed or private token is a plain 404 so nothing leaks.
+/// only credential; an unknown, malformed, private or expired token, or one of a suspended account, is a plain 404 so nothing leaks.
 /// </summary>
 public static class ShareEndpoints
 {
@@ -44,12 +44,25 @@ public static class ShareEndpoints
             .Select(r => (int?)r.Version)
             .FirstOrDefaultAsync();
 
+        List<SharedNote>? notes = null;
+        if (session.ShareIncludeNotes)
+        {
+            notes = (await db.Notes
+                    .Where(n => n.SessionId == session.Id)
+                    .OrderBy(n => n.TimeSec).ThenBy(n => n.CreatedAtUtc)
+                    .ToListAsync())
+                .Select(n => new SharedNote(n.Id, n.TimeSec, n.Text, n.CreatedAtUtc))
+                .ToList();
+        }
+
         return Results.Ok(new SharedSessionResponse(
             SessionEndpoints.ToSharedDetail(session),
             project.Name,
             FirstNonBlank(scene?.DisplayName, scene?.UnityName) ?? session.SceneId,
             version,
-            ShareSettingsDocument.ToElement(session.ShareSettingsJson ?? project.ShareDefaultsJson)));
+            ShareSettingsDocument.ToElement(session.ShareSettingsJson ?? project.ShareDefaultsJson),
+            session.ShareAllowEmbed,
+            notes));
     }
 
     public static async Task<IResult> DownloadReplayAsync(string token, MoodyBluesDbContext db, StoragePaths paths, HttpContext httpContext)
@@ -71,6 +84,10 @@ public static class ShareEndpoints
 
     private static async Task<Session?> FindAsync(string token, MoodyBluesDbContext db) =>
         ShareTokens.IsWellFormed(token)
-            ? await db.Sessions.FirstOrDefaultAsync(s => s.ShareToken == token && s.IsPublic)
+            ? await db.Sessions.FirstOrDefaultAsync(s => s.ShareToken == token && s.IsPublic &&
+                // An expired link is as good as a disabled one.
+                (s.ShareExpiresAtUtc == null || s.ShareExpiresAtUtc > DateTime.UtcNow) &&
+                // A suspended owner's links are unavailable (404) until the account is restored.
+                !db.Projects.Any(p => p.Id == s.ProjectId && db.Users.Any(u => u.Id == p.UserId && u.SuspendedAtUtc != null)))
             : null;
 }

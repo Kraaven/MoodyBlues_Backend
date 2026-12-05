@@ -57,25 +57,7 @@ public sealed class ServerConfig
     /// </summary>
     public int MaxStreamMessageBytes { get; init; } = 160 * 1024;
 
-    /// <summary>Largest accepted scene upload, measured after gzip decompression.</summary>
-    public long MaxSceneUploadBytes { get; init; } = 512L * 1024 * 1024;
-
-    // ---- Quotas (security plan, phase 1). A value of 0 disables that quota. -------------------
-
-    /// <summary>Stored scene versions per scene, current and archived together.</summary>
-    public int MaxRevisionsPerScene { get; init; } = 200;
-
-    /// <summary>Sessions per project that are recording at the same time.</summary>
-    public int MaxConcurrentSessionsPerProject { get; init; } = 50;
-
-    /// <summary>Raw log size of one session. The stream is closed once it is reached.</summary>
-    public long MaxSessionRawLogBytes { get; init; } = 512L * 1024 * 1024;
-
-    /// <summary>Wall-clock length of one session, measured from its handshake.</summary>
-    public TimeSpan MaxSessionDuration { get; init; } = TimeSpan.FromHours(6);
-
-    /// <summary>All scene and session files of one project together.</summary>
-    public long MaxStoragePerProjectBytes { get; init; } = 20L * 1024 * 1024 * 1024;
+    // Quotas are not configuration: they are admin-editable settings in the database (Data/AppSettings.cs, Common/Limits.cs).
 
     /// <summary>One compile is cancelled after this long, so a pathological log cannot stall the worker.</summary>
     public TimeSpan CompileTimeout { get; init; } = TimeSpan.FromMinutes(10);
@@ -90,6 +72,15 @@ public sealed class ServerConfig
     public string JwtSecret { get; init; } = InsecureDefaultJwtSecret;
 
     public const string InsecureDefaultJwtSecret = "insecure-dev-only-jwt-secret-change-me-1234567890";
+
+    /// <summary>
+    /// Secret the project keys are encrypted with at rest (<see cref="Data.IngestKeyProtector"/>). Separate from
+    /// <see cref="JwtSecret"/> so that rotating or leaking one does not affect the other. The default is insecure;
+    /// <see cref="StartupChecks"/> refuses it over https.
+    /// </summary>
+    public string KeyEncryptionSecret { get; init; } = InsecureDefaultKeyEncryptionSecret;
+
+    public const string InsecureDefaultKeyEncryptionSecret = "insecure-dev-only-key-encryption-secret-1234567890";
 
     /// <summary>Origins the dashboard SPA is served from (comma-separated in the environment variable).</summary>
     public string[] CorsOrigins { get; init; } = ["http://localhost:5173"];
@@ -109,10 +100,48 @@ public sealed class ServerConfig
     public string CookieSameSite { get; init; } = "Lax";
 
     /// <summary>
-    /// Trust X-Forwarded-For/Proto and CF-Connecting-IP. Only safe when the backend is reachable
-    /// solely through the reverse proxy (docker-compose publishes no backend port).
+    /// Trust X-Forwarded-For/Proto. Only safe when the backend is reachable solely through the
+    /// reverse proxy (docker-compose publishes no backend port).
     /// </summary>
     public bool TrustForwardedHeaders { get; init; }
+
+    /// <summary>
+    /// The reverse proxies whose X-Forwarded-* headers are believed, as written in
+    /// <c>MOODYBLUES_TRUSTED_PROXIES</c>: hostnames, IP addresses or CIDR ranges (see <see cref="TrustedProxyList"/>).
+    /// Required when <see cref="TrustForwardedHeaders"/> is on: trusting every sender would let any container
+    /// on the shared proxy network spoof its client address.
+    /// </summary>
+    public string[] TrustedProxies { get; init; } = [];
+
+    /// <summary>
+    /// Use the <c>CF-Connecting-IP</c> header as the client address for rate limiting. Only safe when the
+    /// origin accepts traffic from Cloudflare's IP ranges alone: otherwise anyone can send the header and
+    /// pick their own rate-limit bucket.
+    /// </summary>
+    public bool TrustCloudflare { get; init; }
+
+    /// <summary>
+    /// The one admin account's email (<c>MOODYBLUES_ADMIN_EMAIL</c>). At every startup the account with this address is
+    /// made an admin (created first if missing) and every other account is a plain user. Unset: there is no admin.
+    /// </summary>
+    public string? AdminEmail
+    {
+        get => _adminEmail;
+        // Same normalisation as stored accounts (trim + lowercase), so "Support@X.com" matches the account "support@x.com".
+        init => _adminEmail = value?.Trim().ToLowerInvariant();
+    }
+
+    private readonly string? _adminEmail;
+
+    /// <summary>Password the admin account is created with (<c>MOODYBLUES_ADMIN_PASSWORD</c>); only used when the account does not exist yet.</summary>
+    public string? AdminPassword { get; init; }
+
+    /// <summary>
+    /// File the backup job writes the time of its last successful run into (<c>MOODYBLUES_BACKUP_STATUS_FILE</c>, one ISO-8601 UTC
+    /// timestamp; <c>deploy.sh backup</c> writes it, and docker-compose mounts its directory read-only). The health check, the
+    /// admin overview and the stale-backup alert read it. Unset: backups are not monitored.
+    /// </summary>
+    public string? BackupStatusFile { get; init; }
 
     // ---- Email -------------------------------------------------------------------------------
 
@@ -155,20 +184,20 @@ public sealed class ServerConfig
             StreamInactivityTimeout = TimeSpan.FromSeconds(TryParseInt(Env("MOODYBLUES_STREAM_INACTIVITY_TIMEOUT_SECONDS"), 30)),
             StreamHeartbeatInterval = TimeSpan.FromSeconds(Math.Max(1, TryParseInt(Env("MOODYBLUES_STREAM_HEARTBEAT_SECONDS"), 10))),
             ReconnectGracePeriod = TimeSpan.FromSeconds(TryParseInt(Env("MOODYBLUES_RECONNECT_GRACE_SECONDS"), 60)),
-            MaxSceneUploadBytes = TryParseInt(Env("MOODYBLUES_MAX_SCENE_UPLOAD_MB"), 512) * 1024L * 1024L,
-            MaxRevisionsPerScene = TryParseInt(Env("MOODYBLUES_MAX_REVISIONS_PER_SCENE"), 200),
-            MaxConcurrentSessionsPerProject = TryParseInt(Env("MOODYBLUES_MAX_CONCURRENT_SESSIONS"), 50),
-            MaxSessionRawLogBytes = TryParseInt(Env("MOODYBLUES_MAX_SESSION_MB"), 512) * 1024L * 1024L,
-            MaxSessionDuration = TimeSpan.FromMinutes(TryParseInt(Env("MOODYBLUES_MAX_SESSION_MINUTES"), 360)),
-            MaxStoragePerProjectBytes = TryParseInt(Env("MOODYBLUES_MAX_STORAGE_GB"), 20) * 1024L * 1024L * 1024L,
             CompileTimeout = TimeSpan.FromMinutes(Math.Max(1, TryParseInt(Env("MOODYBLUES_COMPILE_TIMEOUT_MINUTES"), 10))),
             OptimizerMemoryLimitMb = Math.Max(256, TryParseInt(Env("MOODYBLUES_OPTIMIZER_MEMORY_MB"), 2048)),
             OptimizerScript = Env("MOODYBLUES_OPTIMIZER_SCRIPT") ?? "/opt/optimize-scene/optimize-scene.mjs",
             JwtSecret = Env("MOODYBLUES_JWT_SECRET") ?? InsecureDefaultJwtSecret,
+            KeyEncryptionSecret = Env("MOODYBLUES_KEY_ENCRYPTION_SECRET") ?? InsecureDefaultKeyEncryptionSecret,
             CorsOrigins = ParseCorsOrigins(Env("MOODYBLUES_CORS_ORIGIN")),
             AccessTokenLifetime = TimeSpan.FromMinutes(Math.Clamp(TryParseInt(Env("MOODYBLUES_ACCESS_TOKEN_MINUTES"), 15), 1, 24 * 60)),
             RefreshTokenLifetime = TimeSpan.FromDays(Math.Clamp(TryParseInt(Env("MOODYBLUES_REFRESH_TOKEN_DAYS"), 14), 1, 365)),
             TrustForwardedHeaders = Env("MOODYBLUES_TRUST_FORWARDED_HEADERS") is "1" or "true" or "True",
+            TrustedProxies = TrustedProxyList.Parse(Env("MOODYBLUES_TRUSTED_PROXIES")),
+            TrustCloudflare = Env("MOODYBLUES_TRUST_CLOUDFLARE") is "1" or "true" or "True",
+            AdminEmail = Env("MOODYBLUES_ADMIN_EMAIL")?.Trim().ToLowerInvariant(),
+            AdminPassword = Env("MOODYBLUES_ADMIN_PASSWORD"),
+            BackupStatusFile = Env("MOODYBLUES_BACKUP_STATUS_FILE"),
             SmtpHost = Env("MOODYBLUES_SMTP_HOST"),
             SmtpPort = TryParseInt(Env("MOODYBLUES_SMTP_PORT"), 587),
             SmtpUser = Env("MOODYBLUES_SMTP_USER"),

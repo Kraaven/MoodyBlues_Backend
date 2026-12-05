@@ -12,7 +12,7 @@ public enum SceneProcessingStatus
     /// <summary>Registry built and optimized GLB available.</summary>
     Ready = 2,
 
-    /// <summary>Optimization failed. The raw GLB is still servable; see <see cref="SceneRevision.RegistryReady"/> for replays.</summary>
+    /// <summary>Optimization failed. The uploaded GLB is still servable; see <see cref="SceneRevision.RegistryReady"/> for replays.</summary>
     Failed = 3,
 }
 
@@ -63,24 +63,23 @@ public sealed class SceneRevision
     /// </summary>
     public int Version { get; set; }
 
-    /// <summary>Meshes the exporter could not read and left out (reported by the client, runtime exports only).</summary>
-    public int SkippedMeshCount { get; set; }
-
-    /// <summary>Path relative to ScenesDir of the GLB exactly as uploaded.</summary>
+    /// <summary>Path relative to ScenesDir of the GLB as uploaded, gzip-compressed (<see cref="Scenes.GlbStorage"/>).</summary>
     public required string RawGlbPath { get; set; }
 
+    /// <summary>Stored (compressed) size of the upload; what counts against the account's storage.</summary>
     public long RawSizeBytes { get; set; }
 
-    /// <summary>Path relative to ScenesDir of the optimized GLB, once <see cref="Status"/> is Ready.</summary>
+    /// <summary>Size of the upload after decompression.</summary>
+    public long RawDecodedSizeBytes { get; set; }
+
+    /// <summary>Path relative to ScenesDir of the optimized GLB (brotli-compressed, the only stored copy), once <see cref="Status"/> is Ready.</summary>
     public string? OptimizedGlbPath { get; set; }
 
+    /// <summary>Stored (compressed) size of the optimized GLB; counts against the account's storage.</summary>
     public long? OptimizedSizeBytes { get; set; }
 
-    /// <summary>
-    /// Size of the pre-gzipped copy of the optimized GLB (<see cref="StoragePaths.OptimizedGlbGzipFile"/>, next to it),
-    /// counted against the project's storage. Null when it was not written; the endpoint then serves the plain file.
-    /// </summary>
-    public long? OptimizedGzipSizeBytes { get; set; }
+    /// <summary>Size of the optimized GLB after decompression; what the viewer downloads and the dashboard shows.</summary>
+    public long? OptimizedDecodedSizeBytes { get; set; }
 
     /// <summary>Path relative to ScenesDir of the object registry JSON the session compiler reads.</summary>
     public string? RegistryPath { get; set; }
@@ -97,8 +96,11 @@ public sealed class SceneRevision
 
     public DateTime CreatedAtUtc { get; set; }
 
-    /// <summary>Size of whichever file the dashboard serves: optimized when Ready, otherwise raw.</summary>
-    public long ServableSizeBytes => Status == SceneProcessingStatus.Ready && OptimizedSizeBytes.HasValue
-        ? OptimizedSizeBytes.Value
-        : RawSizeBytes;
+    /// <summary>Stored bytes of both files: what this version costs in storage.</summary>
+    public long StoredBytes => RawSizeBytes + (OptimizedSizeBytes ?? 0);
+
+    /// <summary>Decoded size of whichever file the dashboard serves: optimized when Ready, otherwise the upload.</summary>
+    public long ServableSizeBytes => Status == SceneProcessingStatus.Ready && OptimizedDecodedSizeBytes.HasValue
+        ? OptimizedDecodedSizeBytes.Value
+        : RawDecodedSizeBytes;
 }

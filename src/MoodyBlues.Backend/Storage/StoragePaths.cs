@@ -9,8 +9,8 @@ namespace MoodyBlues.Backend.Storage;
 /// </summary>
 public sealed class StoragePaths(ServerConfig config)
 {
-    public const string OptimizedGlbFile = "optimized.glb";
-    public const string OptimizedGlbGzipFile = "optimized.glb.gz";
+    /// <summary>The optimized GLB, brotli-compressed: the only stored copy of it (see <see cref="Scenes.GlbStorage"/>).</summary>
+    public const string OptimizedGlbCompressedFile = "optimized.glb.br";
     public const string RegistryFile = "registry.json";
     public const string RawLogFile = "raw.mblog";
     public const string RawLogCompressedFile = "raw.mblog.br";

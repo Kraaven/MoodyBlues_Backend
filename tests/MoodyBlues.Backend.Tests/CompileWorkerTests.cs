@@ -229,6 +229,8 @@ public class CompileWorkerTests : IDisposable
         using MoodyBluesDbContext check = Db();
         Session session = (await check.Sessions.FindAsync(id))!;
         Assert.Equal(SessionStatus.Failed, session.Status);
+        // A fixed sentence: the exception names server paths, and a public share link shows this message.
+        Assert.Equal(CompileWorker.CompileFailedMessage, session.ErrorMessage);
         Assert.EndsWith(StoragePaths.RawLogFile, session.RawLogPath);
         Assert.True(File.Exists(_paths.SessionFull(session.RawLogPath)));
     }

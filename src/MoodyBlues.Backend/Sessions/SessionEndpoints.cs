@@ -4,6 +4,7 @@ using System.Security.Claims;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Net.Http.Headers;
 using MoodyBlues.Backend.Auth;
 using MoodyBlues.Backend.Common;
@@ -31,10 +32,12 @@ public static class SessionEndpoints
         group.MapGet("/", GetAsync);
         group.MapGet("/replay", DownloadReplayAsync);
         group.MapPut("/sharing", SetSharingAsync);
+        group.MapPut("/pin", SetPinAsync);
         group.MapPost("/sharing/reset", ResetSharingAsync);
         group.MapPut("/share-settings", SetShareSettingsAsync);
         group.MapPost("/recompile", RecompileAsync);
         group.MapDelete("/", DeleteAsync);
+        NoteEndpoints.Map(group);
     }
 
     public static async Task<IResult> ListAsync(
@@ -43,13 +46,16 @@ public static class SessionEndpoints
         int? version,
         bool? awaitingScene,
         ClaimsPrincipal principal,
-        MoodyBluesDbContext db)
+        MoodyBluesDbContext db,
+        IMemoryCache cache)
     {
-        (IResult? error, Project? _) = await ProjectAccess.FindOwnedAsync(db, principal, projectId);
+        (IResult? error, Project? project) = await ProjectAccess.FindOwnedAsync(db, principal, projectId);
         if (error is not null)
         {
             return error;
         }
+
+        int retentionDays = (await Limits.ForUserAsync(db, cache, project!.UserId)).RetentionDays;
 
         if (!PathSegments.IsSafe(sceneId))
         {
@@ -97,13 +103,15 @@ public static class SessionEndpoints
                 x.Session.EndedCleanly, x.Session.DurationSeconds, x.Session.ObjectCount, x.Session.SpawnCount,
                 x.Session.KeyframeCount, x.Session.ReplaySizeBytes, x.Session.RawLogSizeBytes, x.SceneVersion,
                 x.Session.ErrorMessage, x.Session.InfoLogCount, x.Session.WarningLogCount, x.Session.ErrorLogCount,
-                SessionActivity.FromJson(x.Session.ActivityJson), x.Session.IsPublic, x.Session.ShareToken))
+                SessionActivity.FromJson(x.Session.ActivityJson), x.Session.IsPublic, x.Session.ShareToken,
+                x.Session.ShareExpiresAtUtc, x.Session.Pinned, Retention.DeleteAfterUtc(x.Session, retentionDays),
+                MetadataOf(x.Session)))
             .ToList();
 
         return Results.Ok(sessions);
     }
 
-    public static async Task<IResult> GetAsync(string sessionId, ClaimsPrincipal principal, MoodyBluesDbContext db)
+    public static async Task<IResult> GetAsync(string sessionId, ClaimsPrincipal principal, MoodyBluesDbContext db, IMemoryCache cache)
     {
         (IResult? error, Session? s) = await CheckOwnershipAsync(sessionId, principal, db);
         if (error is not null)
@@ -111,23 +119,28 @@ public static class SessionEndpoints
             return error;
         }
 
-        return Results.Ok(ToDetail(s!));
+        Guid ownerId = await db.Projects.Where(p => p.Id == s!.ProjectId).Select(p => p.UserId).FirstAsync();
+        return Results.Ok(ToDetail(s!, (await Limits.ForUserAsync(db, cache, ownerId)).RetentionDays));
     }
 
-    internal static SessionDetailResponse ToDetail(Session s) => new(
+    internal static SessionDetailResponse ToDetail(Session s, int retentionDays) => new(
         s.Id, s.ProjectId, s.SceneId, s.SceneHash, s.CreatedAtUtc, s.LastActivityUtc, s.Status, s.EndedCleanly,
         s.ConnectionCount, s.DurationSeconds, s.ObjectCount, s.SpawnCount, s.KeyframeCount,
         s.ReplaySizeBytes, s.RawLogSizeBytes, s.DeltaPromotions, s.HardClamps, s.DroppedEvents, s.RotationWidenings,
         s.CompilerVersion, s.CompiledAtUtc, s.ErrorMessage, s.InfoLogCount, s.WarningLogCount, s.ErrorLogCount,
-        SessionActivity.FromJson(s.ActivityJson), s.IsPublic, s.ShareToken, ShareSettingsDocument.ToElement(s.ShareSettingsJson));
+        SessionActivity.FromJson(s.ActivityJson), s.IsPublic, s.ShareToken, ShareSettingsDocument.ToElement(s.ShareSettingsJson),
+        s.ShareExpiresAtUtc, s.Pinned, Retention.DeleteAfterUtc(s, retentionDays),
+        MetadataOf(s), s.ShareIncludeNotes, s.ShareAllowEmbed);
+
+    internal static SessionMetadataView MetadataOf(Session s) => new(s.BuildVersion, s.Platform, s.UnityVersion, s.Label, s.Tags);
 
     /// <summary>The anonymous view of a session: no project id, public flag or token.</summary>
     internal static SharedSessionDetail ToSharedDetail(Session s) => new(
         s.Id, s.SceneId, s.SceneHash, s.CreatedAtUtc, s.LastActivityUtc, s.Status, s.EndedCleanly,
         s.ConnectionCount, s.DurationSeconds, s.ObjectCount, s.SpawnCount, s.KeyframeCount,
         s.ReplaySizeBytes, s.RawLogSizeBytes, s.DeltaPromotions, s.HardClamps, s.DroppedEvents, s.RotationWidenings,
-        s.CompilerVersion, s.CompiledAtUtc, s.ErrorMessage, s.InfoLogCount, s.WarningLogCount, s.ErrorLogCount,
-        SessionActivity.FromJson(s.ActivityJson));
+        s.CompiledAtUtc, s.ErrorMessage, s.InfoLogCount, s.WarningLogCount, s.ErrorLogCount,
+        SessionActivity.FromJson(s.ActivityJson), MetadataOf(s));
 
     /// <summary>
     /// Turns public sharing on or off. The token is created on first use and kept while private. A session
@@ -146,7 +159,16 @@ public static class SessionEndpoints
             return error;
         }
 
+        if (request.ExpiresInDays is not (null or 7 or 30))
+        {
+            return Results.BadRequest("expiresInDays must be 7, 30 or null (never).");
+        }
+
         session!.IsPublic = request.IsPublic;
+        session.ShareIncludeNotes = request.IncludeNotes ?? session.ShareIncludeNotes;
+        session.ShareAllowEmbed = request.AllowEmbed ?? session.ShareAllowEmbed;
+        // A link that is switched off has no expiry to keep: turning it on again asks for one.
+        session.ShareExpiresAtUtc = request.IsPublic && request.ExpiresInDays is { } days ? DateTime.UtcNow.AddDays(days) : null;
         if (request.IsPublic && session.ShareToken is null)
         {
             session.ShareToken = ShareTokens.Create();
@@ -160,9 +182,9 @@ public static class SessionEndpoints
                 .FirstOrDefaultAsync();
         }
 
-        AuditLog.Add(db, UserIdOf(principal), AuditLog.SessionShare, session.Id.ToString(), request.IsPublic ? "public" : "private");
+        AuditLog.Add(db, UserIdOf(principal), AuditLog.SessionShare, session.Id.ToString(), (request.IsPublic ? (request.ExpiresInDays is { } d ? $"public, expires in {d} days" : "public") : "private") + $", notes {(session.ShareIncludeNotes ? "shared" : "private")}, embed {(session.ShareAllowEmbed ? "allowed" : "off")}");
         await db.SaveChangesAsync();
-        return Results.Ok(new SharingResponse(session.IsPublic, session.ShareToken));
+        return Results.Ok(new SharingResponse(session.IsPublic, session.ShareToken, session.ShareExpiresAtUtc, session.ShareIncludeNotes, session.ShareAllowEmbed));
     }
 
     /// <summary>Replaces (or, with null, clears) this link's viewer settings.</summary>
@@ -202,10 +224,29 @@ public static class SessionEndpoints
         session!.ShareToken = ShareTokens.Create();
         AuditLog.Add(db, UserIdOf(principal), AuditLog.SessionShareReset, session.Id.ToString(), session.IsPublic ? "public" : "private");
         await db.SaveChangesAsync();
-        return Results.Ok(new SharingResponse(session.IsPublic, session.ShareToken));
+        return Results.Ok(new SharingResponse(session.IsPublic, session.ShareToken, session.ShareExpiresAtUtc, session.ShareIncludeNotes, session.ShareAllowEmbed));
     }
 
-    private static Guid? UserIdOf(ClaimsPrincipal principal) => CurrentUser.TryGetUserId(principal, out Guid id) ? id : null;
+    /// <summary>The owner's "Keep": pins a session so retention never deletes it, or unpins it.</summary>
+    public static async Task<IResult> SetPinAsync(
+        string sessionId, PinRequest request, ClaimsPrincipal principal, MoodyBluesDbContext db, IMemoryCache cache)
+    {
+        (IResult? error, Session? session) = await CheckOwnershipAsync(sessionId, principal, db);
+        if (error is not null)
+        {
+            return error;
+        }
+
+        session!.Pinned = request.Pinned;
+        AuditLog.Add(db, UserIdOf(principal), AuditLog.SessionPin, session.Id.ToString(), request.Pinned ? "pinned" : "unpinned");
+        await db.SaveChangesAsync();
+
+        Guid ownerId = await db.Projects.Where(p => p.Id == session.ProjectId).Select(p => p.UserId).FirstAsync();
+        int retentionDays = (await Limits.ForUserAsync(db, cache, ownerId)).RetentionDays;
+        return Results.Ok(new PinResponse(session.Pinned, Retention.DeleteAfterUtc(session, retentionDays)));
+    }
+
+    internal static Guid? UserIdOf(ClaimsPrincipal principal) => CurrentUser.TryGetUserId(principal, out Guid id) ? id : null;
 
     /// <summary>
     /// The compiled replay file. Stored brotli-compressed and sent with <c>Content-Encoding: br</c>,
@@ -241,8 +282,18 @@ public static class SessionEndpoints
             return Results.NotFound("The replay file is not on disk.");
         }
 
+        // no-cache lets the browser keep the file but makes it revalidate; the ETag turns that revalidation
+        // into a bodyless 304 for as long as the session has not been recompiled.
+        bool brotli = AcceptEncoding.Accepts(httpContext.Request, "br");
+        string etag = ReplayETag(session, brotli);
         httpContext.Response.Headers.CacheControl = "private, no-cache";
         httpContext.Response.Headers.Append(HeaderNames.Vary, HeaderNames.AcceptEncoding);
+        httpContext.Response.Headers.ETag = etag;
+        if (MatchesIfNoneMatch(httpContext.Request, etag))
+        {
+            return Results.StatusCode(StatusCodes.Status304NotModified);
+        }
+
         if (session.ReplayDecodedSizeBytes > 0)
         {
             // Content-Length is the compressed size (or absent when decompressing on the fly), so
@@ -252,7 +303,7 @@ public static class SessionEndpoints
         }
 
         string downloadName = $"{session.Id:N}.mbr";
-        if (AcceptEncoding.Accepts(httpContext.Request, "br"))
+        if (brotli)
         {
             httpContext.Response.Headers.ContentEncoding = "br";
             return Results.File(fullPath, "application/octet-stream", downloadName);
@@ -261,6 +312,32 @@ public static class SessionEndpoints
         // A client that cannot decode brotli gets the plain bytes, decompressed as they are sent.
         var file = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, useAsync: true);
         return Results.Stream(new BrotliStream(file, CompressionMode.Decompress), "application/octet-stream", downloadName);
+    }
+
+    /// <summary>
+    /// A strong validator for the replay as it would be sent: it changes when the session is recompiled (new
+    /// compile time, compiler version or size) and differs between the brotli and the decompressed
+    /// representation, since those are different bytes behind the same URL (<c>Vary: Accept-Encoding</c>).
+    /// </summary>
+    internal static string ReplayETag(Session session, bool brotli)
+    {
+        string identity = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{session.Id:N}|{session.CompilerVersion}|{session.CompiledAtUtc?.Ticks}|{session.ReplaySizeBytes}|{session.ReplayDecodedSizeBytes}");
+        return $"\"{Hashing.Sha256Hex(identity)[..24]}{(brotli ? "-br" : "")}\"";
+    }
+
+    /// <summary>True when If-None-Match lists <paramref name="etag"/> (weak comparison, as RFC 9110 requires for GET) or is "*".</summary>
+    private static bool MatchesIfNoneMatch(HttpRequest request, string etag)
+    {
+        IList<EntityTagHeaderValue>? candidates = request.GetTypedHeaders().IfNoneMatch;
+        if (candidates is null || candidates.Count == 0)
+        {
+            return false;
+        }
+
+        var current = new EntityTagHeaderValue(etag);
+        return candidates.Any(c => c == EntityTagHeaderValue.Any || c.Compare(current, useStrongComparison: false));
     }
 
     /// <summary>Rebuilds the replay of a failed build; any other session is not rebuilt.</summary>
@@ -305,21 +382,11 @@ public static class SessionEndpoints
             return Results.Conflict("The session is still recording or compiling.");
         }
 
-        db.Sessions.Remove(session);
-        AuditLog.Add(
-            db,
-            CurrentUser.TryGetUserId(principal, out Guid userId) ? userId : null,
-            AuditLog.SessionDelete,
-            session.Id.ToString(),
-            $"{session.ProjectId}/{session.SceneId}, recorded {session.CreatedAtUtc:u}, {session.RawLogSizeBytes + session.ReplaySizeBytes} bytes");
-        await db.SaveChangesAsync();
-
-        // Files after the row, as in SceneDeletion: a failure leaves an orphaned folder, never a row without files.
-        Scenes.SceneDeletion.TryDeleteDirectory(paths.SessionFull(StoragePaths.SessionDir(session.ProjectId, session.Id)));
+        await SessionDeletion.DeleteAsync(db, paths, session, UserIdOf(principal), AuditLog.SessionDelete);
         return Results.NoContent();
     }
 
-    private static async Task<(IResult? Error, Session? Session)> CheckOwnershipAsync(
+    internal static async Task<(IResult? Error, Session? Session)> CheckOwnershipAsync(
         string sessionId,
         ClaimsPrincipal principal,
         MoodyBluesDbContext db)

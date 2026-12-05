@@ -1,0 +1,20 @@
+# Nightly MoodyBlues backup: runs "deploy.sh backup" (database dump + scene/session files, age-encrypted, optionally
+# uploaded with rclone, old local copies pruned). Install by copying to /etc/systemd/system/, adjusting User and the
+# two paths, then: systemctl daemon-reload && systemctl enable --now moodyblues-backup.timer
+# See README "Backup and restore". Nothing here emails: the backend alerts the admin when backups/status/last-backup
+# is older than 26 hours.
+[Unit]
+Description=MoodyBlues backup (encrypted dump of the database and data volumes)
+Wants=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+# A user that may run docker (and owns the repo checkout). Settings come from backup.env in WorkingDirectory.
+User=moodyblues
+WorkingDirectory=/opt/moodyblues/MoodyBlues_Backend
+ExecStart=/opt/moodyblues/MoodyBlues_Backend/deploy.sh backup
+# A dump of a large volume can take a while; do not let a hung rclone block the next night forever.
+TimeoutStartSec=3h
+Nice=10
+IOSchedulingClass=idle

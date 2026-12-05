@@ -4,8 +4,10 @@ using Microsoft.Extensions.Hosting;
 using MoodyBlues.Backend.Common;
 using MoodyBlues.Backend.Config;
 using MoodyBlues.Backend.Data;
+using MoodyBlues.Backend.Email;
 using MoodyBlues.Backend.Ingest;
 using MoodyBlues.Backend.Logging;
+using MoodyBlues.Backend.Monitoring;
 using MoodyBlues.Backend.Scenes;
 using MoodyBlues.Backend.Storage;
 
@@ -32,6 +34,11 @@ public sealed class CompileWorker(
     ActiveConnections connections,
     CompileWorkSignal signal) : BackgroundService
 {
+    /// <summary>The only text a failed compile leaves in <c>Session.ErrorMessage</c>; the exception goes to the log.</summary>
+    public const string CompileFailedMessage = "This session could not be compiled into a replay.";
+
+    public const string CompileTimedOutMessage = "Compiling this session took too long and was stopped.";
+
     private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(5);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -43,7 +50,9 @@ public sealed class CompileWorker(
             try
             {
                 await SealAbandonedAsync(DateTime.UtcNow, stoppingToken);
-                if (await CompileNextAsync(DateTime.UtcNow, stoppingToken))
+                bool compiled = await CompileNextAsync(DateTime.UtcNow, stoppingToken);
+                await FlushNotificationsAsync(DateTime.UtcNow, stoppingToken);
+                if (compiled)
                 {
                     continue;
                 }
@@ -99,10 +108,12 @@ public sealed class CompileWorker(
                 // Handshake happened but the client never streamed anything.
                 s.Status = SessionStatus.Failed;
                 s.ErrorMessage = "No data was received for this session.";
+                ConsoleLog.Info($"Session {s.Id}: ended, no data received.");
             }
             else
             {
                 s.Status = SessionStatus.Queued;
+                ConsoleLog.Info($"Session {s.Id}: ended (client gone), queued for compile.");
             }
 
             sealedCount++;
@@ -114,6 +125,19 @@ public sealed class CompileWorker(
         }
 
         return sealedCount;
+    }
+
+    /// <summary>Emails owners about replays that finished, at most once per project per <see cref="ReplayNotifications.Debounce"/>. Public for tests.</summary>
+    public async Task<int> FlushNotificationsAsync(DateTime nowUtc, CancellationToken cancellationToken)
+    {
+        using IServiceScope scope = scopeFactory.CreateScope();
+        var emails = scope.ServiceProvider.GetService<EmailQueue>();
+        if (emails is null)
+        {
+            return 0;
+        }
+
+        return await ReplayNotifications.FlushAsync(scope.ServiceProvider.GetRequiredService<MoodyBluesDbContext>(), emails, nowUtc, cancellationToken);
     }
 
     /// <summary>Compiles the oldest ready-to-compile session. Public for tests.</summary>
@@ -168,7 +192,7 @@ public sealed class CompileWorker(
         SceneRevision revision = (await db.SceneRevisions.FindAsync([next.ProjectId, next.SceneId, next.SceneHash], cancellationToken))!;
         try
         {
-            await CompileAsync(next, revision, db, cancellationToken);
+            await CompileAsync(next, revision, db, cancellationToken, scope.ServiceProvider.GetService<AlertService>());
         }
         catch (DbUpdateConcurrencyException)
         {
@@ -223,7 +247,8 @@ public sealed class CompileWorker(
         }
     }
 
-    private async Task CompileAsync(Session session, SceneRevision revision, MoodyBluesDbContext db, CancellationToken cancellationToken)
+    private async Task CompileAsync(
+        Session session, SceneRevision revision, MoodyBluesDbContext db, CancellationToken cancellationToken, AlertService? alerts)
     {
         session.Status = SessionStatus.Compiling;
         await db.SaveChangesAsync(cancellationToken);
@@ -267,6 +292,7 @@ public sealed class CompileWorker(
                 ? $"{replay.UnknownObjectEvents} transform event(s) referenced objects missing from the scene and were ignored."
                 : null;
             session.Status = SessionStatus.Ready;
+            await ReplayNotifications.MarkAsync(db, session, cancellationToken);
             await db.SaveChangesAsync(cancellationToken);
 
             if (plainLogToDelete is not null)
@@ -282,16 +308,21 @@ public sealed class CompileWorker(
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             session.Status = SessionStatus.Failed;
-            session.ErrorMessage = $"Compilation took longer than {config.CompileTimeout.TotalMinutes:F0} minutes and was stopped.";
+            session.ErrorMessage = CompileTimedOutMessage;
+            await ReplayNotifications.MarkAsync(db, session, CancellationToken.None);
             await db.SaveChangesAsync(CancellationToken.None);
             ConsoleLog.Warn($"Compile worker: session {session.Id} timed out.");
+            alerts?.Report(AlertKind.CompileFailed, "A session compile failed", $"Session {session.Id} timed out while compiling (more than {config.CompileTimeout.TotalMinutes:F0} minutes).");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             session.Status = SessionStatus.Failed;
-            session.ErrorMessage = $"Compilation failed: {ex.Message}";
+            // The exception text can name server paths and internals, and a public share link shows this message.
+            session.ErrorMessage = CompileFailedMessage;
+            await ReplayNotifications.MarkAsync(db, session, CancellationToken.None);
             await db.SaveChangesAsync(CancellationToken.None);
             ConsoleLog.Error($"Compile worker: session {session.Id} failed.", ex);
+            alerts?.Report(AlertKind.CompileFailed, "A session compile failed", $"Session {session.Id} failed to compile: {ex.GetType().Name}: {ex.Message}");
         }
     }
 }

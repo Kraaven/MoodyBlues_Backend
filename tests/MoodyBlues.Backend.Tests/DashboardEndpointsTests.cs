@@ -37,7 +37,7 @@ public class DashboardEndpointsTests : IDisposable
         var db = TestDbContextFactory.Create();
         Guid user = Guid.NewGuid();
         var created = await HttpResultTestHelpers.ExecuteAndDeserializeAsync<ProjectSummaryResponse>(
-            await ProjectEndpoints.CreateAsync(new CreateProjectRequest("Game"), TestPrincipal.For(user), db, TestProjects.Protector));
+            await ProjectEndpoints.CreateAsync(new CreateProjectRequest("Game"), TestPrincipal.For(user), db, TestProjects.Protector, TestCaches.Fresh()));
         Guid dev = created!.Id;
 
         foreach (string hash in new[] { HashA, HashB })
@@ -45,9 +45,8 @@ public class DashboardEndpointsTests : IDisposable
             await IngestEndpointsTests.SeedRevisionAsync(db, dev, "scene1", hash);
             SceneRevision r = (await db.SceneRevisions.FindAsync(dev, "scene1", hash))!;
             r.Version = hash == HashA ? 1 : 2;
-            string full = _paths.SceneFull(r.RawGlbPath);
-            Directory.CreateDirectory(Path.GetDirectoryName(full)!);
-            await File.WriteAllBytesAsync(full, IngestEndpointsTests.FakeGlb(64));
+            await IngestEndpointsTests.WriteStoredRawAsync(_paths.SceneFull(r.RawGlbPath), IngestEndpointsTests.FakeGlb(64));
+            r.RawDecodedSizeBytes = 64;
         }
 
         Scene scene = (await db.Scenes.FindAsync(dev, "scene1"))!;
@@ -56,15 +55,23 @@ public class DashboardEndpointsTests : IDisposable
         return (user, dev, db);
     }
 
+    /// <summary>A request that accepts gzip, so the stored upload is served as the file itself.</summary>
+    private static DefaultHttpContext GzipRequest()
+    {
+        var http = new DefaultHttpContext();
+        http.Request.Headers.AcceptEncoding = "gzip";
+        return http;
+    }
+
     [Fact]
     public async Task Download_DefaultsToLatestRevision_AndHonoursHash()
     {
         var (user, dev, db) = await SeedAsync();
 
         var latest = Assert.IsType<PhysicalFileHttpResult>(
-            await SceneEndpoints.DownloadAsync(dev, "scene1", null, TestPrincipal.For(user), db, _paths, new DefaultHttpContext()));
+            await SceneEndpoints.DownloadAsync(dev, "scene1", null, TestPrincipal.For(user), db, _paths, GzipRequest()));
         var older = Assert.IsType<PhysicalFileHttpResult>(
-            await SceneEndpoints.DownloadAsync(dev, "scene1", HashA, TestPrincipal.For(user), db, _paths, new DefaultHttpContext()));
+            await SceneEndpoints.DownloadAsync(dev, "scene1", HashA, TestPrincipal.For(user), db, _paths, GzipRequest()));
 
         Assert.Contains(HashB, latest.FileName);
         Assert.Contains(HashA, older.FileName);
@@ -87,7 +94,7 @@ public class DashboardEndpointsTests : IDisposable
         Project project = db.Projects.Single();
 
         var detail = await HttpResultTestHelpers.ExecuteAndDeserializeAsync<ProjectDetailResponse>(
-            await ProjectEndpoints.GetAsync(project.Id, TestPrincipal.For(user), db, TestProjects.Config, TestProjects.Protector));
+            await ProjectEndpoints.GetAsync(project.Id, TestPrincipal.For(user), db, TestProjects.Config, TestProjects.Protector, TestCaches.Fresh()));
 
         SceneResponse scene = Assert.Single(detail!.Scenes);
         Assert.Equal(HashB, scene.LatestHash);
@@ -146,7 +153,7 @@ public class DashboardEndpointsTests : IDisposable
     {
         var (_, dev, db) = await SeedAsync();
         var (status, _) = await HttpResultTestHelpers.ExecuteAsync(
-            await SessionEndpoints.ListAsync(dev, "scene1", null, null, TestPrincipal.For(Guid.NewGuid()), db));
+            await SessionEndpoints.ListAsync(dev, "scene1", null, null, TestPrincipal.For(Guid.NewGuid()), db, TestCaches.Fresh()));
         Assert.Equal(404, status);
     }
 
@@ -155,7 +162,7 @@ public class DashboardEndpointsTests : IDisposable
     {
         var (user, _, db) = await SeedAsync();
         var second = await HttpResultTestHelpers.ExecuteAndDeserializeAsync<ProjectSummaryResponse>(
-            await ProjectEndpoints.CreateAsync(new CreateProjectRequest("Other game"), TestPrincipal.For(user), db, TestProjects.Protector));
+            await ProjectEndpoints.CreateAsync(new CreateProjectRequest("Other game"), TestPrincipal.For(user), db, TestProjects.Protector, TestCaches.Fresh()));
 
         // The caller owns the project, but the scene lives in the first one.
         var (status, _) = await HttpResultTestHelpers.ExecuteAsync(await SceneEndpoints.GetAsync(second!.Id, "scene1", TestPrincipal.For(user), db));
@@ -203,14 +210,14 @@ public class DashboardEndpointsTests : IDisposable
         await db.SaveChangesAsync();
 
         var detail = await HttpResultTestHelpers.ExecuteAndDeserializeAsync<SessionDetailResponse>(
-            await SessionEndpoints.GetAsync(session.Id.ToString(), TestPrincipal.For(user), db));
+            await SessionEndpoints.GetAsync(session.Id.ToString(), TestPrincipal.For(user), db, TestCaches.Fresh()));
         Assert.Equal(dev, detail!.ProjectId);
         Assert.Equal(9, detail.RotationWidenings);
         Assert.Equal(activity.Bins, detail.Activity!.Bins);
         Assert.Equal([0.4, 0.5], Assert.Single(detail.Activity.Gaps));
 
         var (_, listBody) = await HttpResultTestHelpers.ExecuteAsync(
-            await SessionEndpoints.ListAsync(dev, "scene1", null, null, TestPrincipal.For(user), db));
+            await SessionEndpoints.ListAsync(dev, "scene1", null, null, TestPrincipal.For(user), db, TestCaches.Fresh()));
         var list = System.Text.Json.JsonSerializer.Deserialize<List<SessionSummaryResponse>>(
             listBody, new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
         SessionSummaryResponse summary = Assert.Single(list!);
@@ -220,7 +227,7 @@ public class DashboardEndpointsTests : IDisposable
         Assert.DoesNotContain("rawEventCount", listBody);
 
         var (otherUser, _) = await HttpResultTestHelpers.ExecuteAsync(
-            await SessionEndpoints.GetAsync(session.Id.ToString(), TestPrincipal.For(Guid.NewGuid()), db));
+            await SessionEndpoints.GetAsync(session.Id.ToString(), TestPrincipal.For(Guid.NewGuid()), db, TestCaches.Fresh()));
         Assert.Equal(404, otherUser);
     }
 
@@ -236,7 +243,7 @@ public class DashboardEndpointsTests : IDisposable
         await db.SaveChangesAsync();
 
         var (_, body) = await HttpResultTestHelpers.ExecuteAsync(
-            await SessionEndpoints.ListAsync(dev, "scene1", null, null, TestPrincipal.For(user), db));
+            await SessionEndpoints.ListAsync(dev, "scene1", null, null, TestPrincipal.For(user), db, TestCaches.Fresh()));
         Assert.Contains("\"activity\":null", body);
     }
 }

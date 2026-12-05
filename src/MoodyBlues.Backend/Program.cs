@@ -1,12 +1,18 @@
+using System.Net;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Hosting;
+using MoodyBlues.Backend.Account;
+using MoodyBlues.Backend.Admin;
 using MoodyBlues.Backend.Auth;
 using MoodyBlues.Backend.Common;
 using MoodyBlues.Backend.Compiler;
@@ -15,6 +21,7 @@ using MoodyBlues.Backend.Data;
 using MoodyBlues.Backend.Email;
 using MoodyBlues.Backend.Ingest;
 using MoodyBlues.Backend.Logging;
+using MoodyBlues.Backend.Monitoring;
 using MoodyBlues.Backend.Projects;
 using MoodyBlues.Backend.Scenes;
 using MoodyBlues.Backend.Scenes.Processing;
@@ -23,27 +30,17 @@ using MoodyBlues.Backend.Storage;
 
 var config = ServerConfig.FromEnvironment();
 
-if (config.JwtSecret == ServerConfig.InsecureDefaultJwtSecret)
-{
-    ConsoleLog.Warn("MOODYBLUES_JWT_SECRET is not set; using the insecure development default. Set it before deploying.");
-}
-else if (System.Text.Encoding.UTF8.GetByteCount(config.JwtSecret) < 32)
-{
-    throw new InvalidOperationException("MOODYBLUES_JWT_SECRET must be at least 32 bytes long.");
-}
-
-if (config.CorsOrigins.Contains("*"))
-{
-    throw new InvalidOperationException("MOODYBLUES_CORS_ORIGIN cannot be '*': the dashboard sends credentials. List the dashboard's origins.");
-}
-
-if (!config.SmtpEnabled)
-{
-    ConsoleLog.Warn("MOODYBLUES_SMTP_HOST is not set; verification and password-reset emails are written to this log instead of being sent. Set it before deploying.");
-}
+StartupChecks.Validate(config);
 
 var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.UseUrls($"http://{config.Host}:{config.Port}");
+
+// The compile and scene workers poll the database every few seconds; at Information, EF Core logs every SQL
+// command, which made ~38,000 lines an hour of the server log. Warnings and errors still show; the
+// application's own ConsoleLog lines (one per upload, session start and end, and compile) carry the story.
+builder.Logging.AddFilter("Microsoft.EntityFrameworkCore", Microsoft.Extensions.Logging.LogLevel.Warning);
+builder.Logging.AddFilter("Microsoft.EntityFrameworkCore.Database.Command", Microsoft.Extensions.Logging.LogLevel.Warning);
+builder.Logging.AddFilter("Microsoft.AspNetCore", Microsoft.Extensions.Logging.LogLevel.Warning);
 
 builder.Services.AddSingleton(config);
 builder.Services.AddSingleton<StoragePaths>();
@@ -54,8 +51,11 @@ builder.Services.AddSingleton<CompileWorkSignal>();
 builder.Services.AddSingleton<StreamServer>();
 builder.Services.AddSingleton<JwtTokenService>();
 builder.Services.AddSingleton<IngestKeyProtector>();
+builder.Services.AddMemoryCache();
 builder.Services.AddSingleton<EmailQueue>();
 builder.Services.AddSingleton<AccountExistsThrottle>();
+builder.Services.AddSingleton<LoginThrottle>();
+builder.Services.AddSingleton<AlertService>();
 if (config.SmtpEnabled)
 {
     builder.Services.AddSingleton<IEmailSender, SmtpEmailSender>();
@@ -69,11 +69,13 @@ builder.Services.AddHostedService<EmailDispatchService>();
 builder.Services.AddScoped<IGltfOptimizer, NodeGltfOptimizer>();
 builder.Services.AddHostedService<SceneProcessingWorker>();
 builder.Services.AddHostedService<CompileWorker>();
-builder.Services.AddHostedService<UnityNameBackfillService>();
+builder.Services.AddHostedService<UsageSnapshotService>();
+builder.Services.AddHostedService<RetentionService>();
+builder.Services.AddHostedService<AlertMonitorService>();
 builder.Services.AddDbContext<MoodyBluesDbContext>(options => options.UseNpgsql(config.DbConnectionString));
 builder.Services.AddRequestDecompression();
 
-builder.Services.AddMoodyBluesRateLimits(config.TrustForwardedHeaders);
+builder.Services.AddMoodyBluesRateLimits(config.TrustCloudflare);
 
 // Enums travel as their names ("Ready", not 3) so the dashboard needs no lookup table.
 builder.Services.ConfigureHttpJsonOptions(options => options.SerializerOptions.Converters.Add(new JsonStringEnumConverter()));
@@ -104,19 +106,51 @@ builder.Services
 
                 return Task.CompletedTask;
             },
+            // A signed token is only as good as the account's current security stamp: password resets,
+            // sign out everywhere and the like rotate it, which kills every access token issued before.
+            OnTokenValidated = async context =>
+            {
+                IServiceProvider services = context.HttpContext.RequestServices;
+                if (context.Principal is null ||
+                    !await SecurityStamps.IsCurrentAsync(
+                        services.GetRequiredService<MoodyBluesDbContext>(),
+                        services.GetRequiredService<IMemoryCache>(),
+                        context.Principal,
+                        context.HttpContext.RequestAborted))
+                {
+                    context.Fail("The access token was revoked.");
+                }
+            },
         };
     });
-builder.Services.AddAuthorization();
+builder.Services.AddAuthorization(options => options.AddPolicy(
+    AdminAccess.Policy,
+    policy => policy.RequireAuthenticatedUser().AddRequirements(new AdminRequirement())));
+builder.Services.AddScoped<IAuthorizationHandler, AdminAuthorizationHandler>();
 
 if (config.TrustForwardedHeaders)
 {
-    // Only safe when the backend is reachable solely through the reverse proxy (docker-compose
-    // publishes no backend port); otherwise a client could spoof its IP for rate limiting.
+    // Only the listed proxies are believed (StartupChecks refuses an empty list): the backend shares the
+    // Docker proxy network with other containers, and trusting any sender would let one of them spoof
+    // X-Forwarded-For and so pick its own rate-limit bucket.
+    (IPAddress[] proxyAddresses, System.Net.IPNetwork[] proxyNetworks) = TrustedProxyList.Resolve(config.TrustedProxies);
+    ConsoleLog.Info(
+        $"Trusting forwarded headers from: {string.Join(", ", proxyAddresses.Select(a => a.ToString()).Concat(proxyNetworks.Select(n => n.ToString())))} " +
+        $"(from {string.Join(", ", config.TrustedProxies)}).");
     builder.Services.Configure<ForwardedHeadersOptions>(options =>
     {
         options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
         options.KnownIPNetworks.Clear();
         options.KnownProxies.Clear();
+        foreach (IPAddress address in proxyAddresses)
+        {
+            options.KnownProxies.Add(address);
+        }
+
+        foreach (System.Net.IPNetwork network in proxyNetworks)
+        {
+            options.KnownIPNetworks.Add(network);
+        }
     });
 }
 
@@ -126,6 +160,7 @@ using (IServiceScope migrationScope = app.Services.CreateScope())
 {
     var db = migrationScope.ServiceProvider.GetRequiredService<MoodyBluesDbContext>();
     await db.Database.MigrateAsync();
+    await AdminBootstrap.ApplyAsync(db, config);
 }
 
 if (config.TrustForwardedHeaders)
@@ -143,18 +178,25 @@ app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
 
-app.MapGet("/health", async (MoodyBluesDbContext db) =>
-    await db.Database.CanConnectAsync() ? Results.Ok(new { status = "ok" }) : Results.StatusCode(503));
+// Unauthenticated and cheap, for an uptime monitor; HealthReport explains the fields. Nothing in it is a path or a secret.
+app.MapGet("/health", async (MoodyBluesDbContext db, IMemoryCache cache) =>
+{
+    (int statusCode, HealthResponse body) = await HealthReport.BuildAsync(db, cache, config, DateTime.UtcNow);
+    return Results.Json(body, statusCode: statusCode);
+});
 
 HandshakeEndpoints.Map(app);
 SceneCheckEndpoints.Map(app);
 StreamServer.Map(app);
 SceneUploadEndpoints.Map(app);
 AuthEndpoints.Map(app);
+AccountEndpoints.Map(app);
 ProjectEndpoints.Map(app);
 SceneEndpoints.Map(app);
 SessionEndpoints.Map(app);
+ProjectSessionsEndpoints.Map(app);
 ShareEndpoints.Map(app);
+AdminEndpoints.Map(app);
 
 ConsoleLog.Info(
     $"MoodyBlues backend listening on http://{config.Host}:{config.Port}/ " +

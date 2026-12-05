@@ -37,15 +37,14 @@ public class ShareEndpointsTests : IDisposable
         var db = TestDbContextFactory.Create();
         Guid user = Guid.NewGuid();
         var created = await HttpResultTestHelpers.ExecuteAndDeserializeAsync<ProjectSummaryResponse>(
-            await ProjectEndpoints.CreateAsync(new CreateProjectRequest("Game"), TestPrincipal.For(user), db, TestProjects.Protector));
+            await ProjectEndpoints.CreateAsync(new CreateProjectRequest("Game"), TestPrincipal.For(user), db, TestProjects.Protector, TestCaches.Fresh()));
         Guid dev = created!.Id;
 
         await IngestEndpointsTests.SeedRevisionAsync(db, dev, "scene1", Hash);
         SceneRevision r = (await db.SceneRevisions.FindAsync(dev, "scene1", Hash))!;
         r.Version = 3;
-        string full = _paths.SceneFull(r.RawGlbPath);
-        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
-        await File.WriteAllBytesAsync(full, IngestEndpointsTests.FakeGlb(64));
+        await IngestEndpointsTests.WriteStoredRawAsync(_paths.SceneFull(r.RawGlbPath), IngestEndpointsTests.FakeGlb(64));
+        r.RawDecodedSizeBytes = 64;
 
         var session = new Session
         {
@@ -89,13 +88,14 @@ public class ShareEndpointsTests : IDisposable
         Assert.Equal("Game", payload.ProjectName);
         Assert.Equal("scene1", payload.SceneName);
         Assert.Equal(3, payload.SceneVersion);
+        Assert.DoesNotContain("compilerVersion", body, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("isPublic", body);
         Assert.DoesNotContain("shareToken", body);
         Assert.DoesNotContain("projectId", body);
         Assert.DoesNotContain(shared.ShareToken!, body);
         Assert.DoesNotContain(session.ProjectId.ToString(), body);
 
-        var (_, detailBody) = await HttpResultTestHelpers.ExecuteAsync(await SessionEndpoints.GetAsync(session.Id.ToString(), TestPrincipal.For(user), db));
+        var (_, detailBody) = await HttpResultTestHelpers.ExecuteAsync(await SessionEndpoints.GetAsync(session.Id.ToString(), TestPrincipal.For(user), db, TestCaches.Fresh()));
         Assert.Contains(shared.ShareToken!, detailBody);
     }
 
@@ -200,15 +200,15 @@ public class ShareEndpointsTests : IDisposable
         Assert.Equal(200, status);
         Assert.Equal("""{"settings":{"version":1,"panels":{"logs":{"available":true}},"x":[1,2]}}""", body);
 
-        var (_, detail) = await HttpResultTestHelpers.ExecuteAsync(await SessionEndpoints.GetAsync(session.Id.ToString(), TestPrincipal.For(user), db));
+        var (_, detail) = await HttpResultTestHelpers.ExecuteAsync(await SessionEndpoints.GetAsync(session.Id.ToString(), TestPrincipal.For(user), db, TestCaches.Fresh()));
         Assert.Contains("\"shareSettings\":{\"version\":1", detail);
 
         var (_, project) = await HttpResultTestHelpers.ExecuteAsync(await ProjectEndpoints.GetAsync(
-            session.ProjectId, TestPrincipal.For(user), db, TestProjects.Config, TestProjects.Protector));
+            session.ProjectId, TestPrincipal.For(user), db, TestProjects.Config, TestProjects.Protector, TestCaches.Fresh()));
         Assert.Contains("\"shareDefaults\":null", project);
         await PutDefaultsAsync(user, session.ProjectId, """{"a":1}""", db);
         (_, project) = await HttpResultTestHelpers.ExecuteAsync(await ProjectEndpoints.GetAsync(
-            session.ProjectId, TestPrincipal.For(user), db, TestProjects.Config, TestProjects.Protector));
+            session.ProjectId, TestPrincipal.For(user), db, TestProjects.Config, TestProjects.Protector, TestCaches.Fresh()));
         Assert.Contains("\"shareDefaults\":{\"a\":1}", project);
     }
 
@@ -393,14 +393,110 @@ public class ShareEndpointsTests : IDisposable
         Assert.Equal(plain, ((MemoryStream)http.Response.Body).ToArray());
     }
 
+    private static DefaultHttpContext ReplayRequest(string acceptEncoding = "br", string? ifNoneMatch = null)
+    {
+        var http = new DefaultHttpContext();
+        http.Request.Headers.AcceptEncoding = acceptEncoding;
+        if (ifNoneMatch is not null)
+        {
+            http.Request.Headers.IfNoneMatch = ifNoneMatch;
+        }
+
+        return http;
+    }
+
+    [Fact]
+    public async Task Replay_Share_SendsAnETag_AndAnswers304ToARevalidationWithIt()
+    {
+        var (user, session, db) = await SeedAsync();
+        SharingResponse shared = await SetAsync(user, session, db, true);
+        await ReadyWithReplayAsync(session, db, Enumerable.Range(0, 500).Select(i => (byte)(i % 7)).ToArray());
+
+        DefaultHttpContext first = ReplayRequest();
+        var ok = await ShareEndpoints.DownloadReplayAsync(shared.ShareToken!, db, _paths, first);
+        string etag = first.Response.Headers.ETag.ToString();
+
+        Assert.IsType<Microsoft.AspNetCore.Http.HttpResults.PhysicalFileHttpResult>(ok);
+        Assert.StartsWith("\"", etag);
+        Assert.EndsWith("\"", etag);
+        Assert.Equal("private, no-cache", first.Response.Headers.CacheControl.ToString());
+        Assert.Equal("br", first.Response.Headers.ContentEncoding.ToString());
+
+        DefaultHttpContext second = ReplayRequest(ifNoneMatch: etag);
+        var notModified = await ShareEndpoints.DownloadReplayAsync(shared.ShareToken!, db, _paths, second);
+
+        Assert.Equal(304, (await HttpResultTestHelpers.ExecuteAsync(notModified)).StatusCode);
+        Assert.Equal(etag, second.Response.Headers.ETag.ToString());
+        Assert.Equal("private, no-cache", second.Response.Headers.CacheControl.ToString());
+        Assert.True(string.IsNullOrEmpty(second.Response.Headers.ContentEncoding.ToString()));
+
+        // A different validator, a weak form of this one and "*" are each handled as the RFC says.
+        Assert.IsType<Microsoft.AspNetCore.Http.HttpResults.PhysicalFileHttpResult>(
+            await ShareEndpoints.DownloadReplayAsync(shared.ShareToken!, db, _paths, ReplayRequest(ifNoneMatch: "\"stale\"")));
+        Assert.Equal(304, (await HttpResultTestHelpers.ExecuteAsync(
+            await ShareEndpoints.DownloadReplayAsync(shared.ShareToken!, db, _paths, ReplayRequest(ifNoneMatch: "W/" + etag)))).StatusCode);
+        Assert.Equal(304, (await HttpResultTestHelpers.ExecuteAsync(
+            await ShareEndpoints.DownloadReplayAsync(shared.ShareToken!, db, _paths, ReplayRequest(ifNoneMatch: "*")))).StatusCode);
+    }
+
+    [Fact]
+    public async Task Replay_ETag_ChangesWhenTheSessionIsRecompiled_AndPerEncoding()
+    {
+        var (user, session, db) = await SeedAsync();
+        SharingResponse shared = await SetAsync(user, session, db, true);
+        await ReadyWithReplayAsync(session, db, Enumerable.Range(0, 500).Select(i => (byte)(i % 7)).ToArray());
+        session.CompiledAtUtc = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        session.CompilerVersion = 4;
+        await db.SaveChangesAsync();
+
+        async Task<string> ETagAsync(string acceptEncoding)
+        {
+            DefaultHttpContext http = ReplayRequest(acceptEncoding);
+            await ShareEndpoints.DownloadReplayAsync(shared.ShareToken!, db, _paths, http);
+            return http.Response.Headers.ETag.ToString();
+        }
+
+        string before = await ETagAsync("br");
+        Assert.Equal(before, await ETagAsync("br"));
+        Assert.NotEqual(before, await ETagAsync("gzip")); // the decompressed bytes are another representation
+
+        session.CompiledAtUtc = session.CompiledAtUtc.Value.AddMinutes(5); // recompiled
+        await db.SaveChangesAsync();
+        string after = await ETagAsync("br");
+        Assert.NotEqual(before, after);
+
+        // The old validator no longer matches: the viewer gets the new file.
+        Assert.IsType<Microsoft.AspNetCore.Http.HttpResults.PhysicalFileHttpResult>(
+            await ShareEndpoints.DownloadReplayAsync(shared.ShareToken!, db, _paths, ReplayRequest(ifNoneMatch: before)));
+    }
+
+    [Fact]
+    public async Task Replay_Owner_Route_SendsAnETag_AndAnswers304()
+    {
+        var (user, session, db) = await SeedAsync();
+        await ReadyWithReplayAsync(session, db, Enumerable.Range(0, 500).Select(i => (byte)(i % 7)).ToArray());
+
+        DefaultHttpContext first = ReplayRequest();
+        await SessionEndpoints.DownloadReplayAsync(session.Id.ToString(), TestPrincipal.For(user), db, _paths, first);
+        string etag = first.Response.Headers.ETag.ToString();
+        Assert.NotEmpty(etag);
+
+        var result = await SessionEndpoints.DownloadReplayAsync(
+            session.Id.ToString(), TestPrincipal.For(user), db, _paths, ReplayRequest(ifNoneMatch: etag));
+
+        Assert.Equal(304, (await HttpResultTestHelpers.ExecuteAsync(result)).StatusCode);
+    }
+
     [Fact]
     public async Task Scene_ServesSessionsRevision_AndIsNotFoundWhenNotUploaded()
     {
         var (user, session, db) = await SeedAsync();
         SharingResponse shared = await SetAsync(user, session, db, true);
 
+        var gzipRequest = new DefaultHttpContext();
+        gzipRequest.Request.Headers.AcceptEncoding = "gzip";
         var file = Assert.IsType<Microsoft.AspNetCore.Http.HttpResults.PhysicalFileHttpResult>(
-            await ShareEndpoints.DownloadSceneAsync(shared.ShareToken!, db, _paths, new DefaultHttpContext()));
+            await ShareEndpoints.DownloadSceneAsync(shared.ShareToken!, db, _paths, gzipRequest));
         Assert.Equal("model/gltf-binary", file.ContentType);
 
         session.SceneHash = new string('b', 64);

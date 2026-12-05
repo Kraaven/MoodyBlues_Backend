@@ -16,6 +16,9 @@ public sealed class JwtTokenService(ServerConfig config)
 {
     public const string UserIdClaimType = ClaimTypes.NameIdentifier;
 
+    /// <summary>The user's <see cref="User.SecurityStamp"/> at issue time.</summary>
+    public const string SecurityStampClaimType = "sstamp";
+
     private const string Issuer = "moodyblues-backend";
     private const string Audience = "moodyblues-dashboard";
 
@@ -30,6 +33,9 @@ public sealed class JwtTokenService(ServerConfig config)
         {
             new Claim(UserIdClaimType, user.Id.ToString()),
             new Claim(ClaimTypes.Email, user.Email),
+            new Claim(SecurityStampClaimType, user.SecurityStamp.ToString("N")),
+            // For display and quick checks only: every admin route re-reads the role from the database (AdminAccess).
+            new Claim(ClaimTypes.Role, user.Role.ToString()),
         };
 
         var token = new JwtSecurityToken(

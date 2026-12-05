@@ -8,7 +8,7 @@ using MoodyBlues.Backend.Logging;
 namespace MoodyBlues.Backend.Ingest;
 
 /// <summary>
-/// <c>POST /scenes/check</c> (Unity Spec 13): asks whether this scene revision is already stored,
+/// <c>POST /scenes/check</c> (Unity Spec 13; upload key): asks whether this scene revision is already stored,
 /// without starting a session. Used by the client's SendScene so a scene can be uploaded ahead of
 /// recording, and only when the stored copy is missing.
 /// </summary>
@@ -24,13 +24,14 @@ public static class SceneCheckEndpoints
     }
 
     /// <summary>
-    /// <c>GET /connection</c>: 200 with the project's name if the ingest key is valid, 401
-    /// otherwise. Read-only and reveals nothing beyond the name of the key's own project.
+    /// <c>GET /connection</c>: 200 with the project's name and the key's kind (<c>record</c> or <c>upload</c>)
+    /// if the key is valid, 401 otherwise. Accepts either key. Read-only and reveals nothing beyond the name
+    /// of the key's own project.
     /// </summary>
     public static async Task<IResult> ConnectionAsync(HttpRequest httpRequest, MoodyBluesDbContext db)
     {
-        (IngestProject? project, IResult? denied) = await IngestAccess.ResolveAsync(db, httpRequest);
-        return denied ?? Results.Ok(new ConnectionResponse(project!.Name));
+        (IngestProject? project, IResult? denied) = await IngestAccess.ResolveAsync(db, httpRequest, required: null);
+        return denied ?? Results.Ok(new ConnectionResponse(project!.Name, project.Kind == ProjectKeyKind.Record ? "record" : "upload"));
     }
 
     /// <summary>Public so tests can call it directly against an in-memory database.</summary>
@@ -41,7 +42,7 @@ public static class SceneCheckEndpoints
             return invalid;
         }
 
-        (IngestProject? project, IResult? denied) = await IngestAccess.ResolveAsync(db, httpRequest);
+        (IngestProject? project, IResult? denied) = await IngestAccess.ResolveAsync(db, httpRequest, ProjectKeyKind.Upload);
         if (denied is not null)
         {
             return denied;

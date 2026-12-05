@@ -4,7 +4,7 @@ using MoodyBlues.Backend.Storage;
 
 namespace MoodyBlues.Backend.Tests;
 
-/// <summary>The Unity scene name read from an uploaded GLB, and its startup backfill.</summary>
+/// <summary>The Unity scene name read from an uploaded GLB.</summary>
 public class SceneNameTests : IDisposable
 {
     private static readonly string Hash = new('a', 64);
@@ -81,51 +81,5 @@ public class SceneNameTests : IDisposable
         Assert.Null(Read(huge));
 
         Assert.Null(GlbSceneName.TryReadFile(Path.Combine(_root, "missing.glb")));
-    }
-
-    private async Task<(MoodyBluesDbContext Db, Guid Project)> SeedSceneAsync(string sceneId, byte[]? glb)
-    {
-        var db = TestDbContextFactory.Create();
-        Guid project = Guid.NewGuid();
-        await IngestEndpointsTests.SeedRevisionAsync(db, project, sceneId, Hash);
-        if (glb is not null)
-        {
-            SceneRevision r = (await db.SceneRevisions.FindAsync(project, sceneId, Hash))!;
-            string full = _paths.SceneFull(r.RawGlbPath);
-            Directory.CreateDirectory(Path.GetDirectoryName(full)!);
-            await File.WriteAllBytesAsync(full, glb);
-        }
-
-        return (db, project);
-    }
-
-    [Fact]
-    public async Task Backfill_NamesScenesFromTheirLatestGlb_AndIsIdempotent()
-    {
-        var (db, project) = await SeedSceneAsync("scene1", TestGlb.WithSceneName("Arena"));
-        await IngestEndpointsTests.SeedRevisionAsync(db, project, "scene2", Hash); // no file on disk
-        await IngestEndpointsTests.SeedRevisionAsync(db, project, "scene3", Hash);
-        string broken = _paths.SceneFull((await db.SceneRevisions.FindAsync(project, "scene3", Hash))!.RawGlbPath);
-        Directory.CreateDirectory(Path.GetDirectoryName(broken)!);
-        await File.WriteAllBytesAsync(broken, IngestEndpointsTests.FakeGlb(64));
-
-        Assert.Equal(1, await UnityNameBackfillService.RunAsync(db, _paths, CancellationToken.None));
-        Assert.Equal("Arena", (await db.Scenes.FindAsync(project, "scene1"))!.UnityName);
-        Assert.Null((await db.Scenes.FindAsync(project, "scene2"))!.UnityName);
-        Assert.Null((await db.Scenes.FindAsync(project, "scene3"))!.UnityName);
-
-        Assert.Equal(0, await UnityNameBackfillService.RunAsync(db, _paths, CancellationToken.None));
-        Assert.Equal("Arena", (await db.Scenes.FindAsync(project, "scene1"))!.UnityName);
-    }
-
-    [Fact]
-    public async Task Backfill_DoesNotOverwriteAnExistingName()
-    {
-        var (db, project) = await SeedSceneAsync("scene1", TestGlb.WithSceneName("FromGlb"));
-        (await db.Scenes.FindAsync(project, "scene1"))!.UnityName = "Existing";
-        await db.SaveChangesAsync();
-
-        Assert.Equal(0, await UnityNameBackfillService.RunAsync(db, _paths, CancellationToken.None));
-        Assert.Equal("Existing", (await db.Scenes.FindAsync(project, "scene1"))!.UnityName);
     }
 }

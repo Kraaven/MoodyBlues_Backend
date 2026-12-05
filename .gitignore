@@ -27,3 +27,6 @@ logs/
 # deploy.sh backup output (database dumps and user files)
 /backups/
 node_modules/
+
+# Settings of deploy.sh backup (age recipient, rclone remote)
+/backup.env

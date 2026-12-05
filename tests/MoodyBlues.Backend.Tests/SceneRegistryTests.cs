@@ -43,9 +43,26 @@ public class SceneRegistryTests : IDisposable
           "buffers": [ { "byteLength": {{bytes.Length}}, "uri": "data:application/octet-stream;base64,{{data}}" } ]
         }
         """;
-        string path = Path.Combine(_dir, "scene.gltf");
-        File.WriteAllText(path, json);
+        string path = Path.Combine(_dir, "scene.glb");
+        File.WriteAllBytes(path, TestGlb.FromJson(json));
         return path;
+    }
+
+    [Theory]
+    [InlineData("external.bin")]
+    [InlineData("../external.bin")]
+    public void Build_RefusesAnExternalBufferFile_EvenWhenItExists(string uri)
+    {
+        File.WriteAllBytes(Path.Combine(_dir, "external.bin"), new byte[36]);
+        string sub = Path.Combine(_dir, "sub");
+        Directory.CreateDirectory(sub);
+        string path = Path.Combine(sub, "scene.glb");
+        File.WriteAllBytes(path, TestGlb.FromJson(
+            $$"""{"asset":{"version":"2.0"},"buffers":[{"byteLength":36,"uri":"{{uri}}"}],"bufferViews":[{"buffer":0,"byteLength":36}]}"""));
+        File.WriteAllBytes(Path.Combine(sub, "external.bin"), new byte[36]);
+
+        // SharpGLTF refuses any non-data: URI when reading a GLB from a stream, so the sibling file is never read.
+        Assert.Throws<NotSupportedException>(() => SceneRegistry.BuildFromGlb(path));
     }
 
     [Fact]

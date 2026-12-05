@@ -2,6 +2,7 @@ using System.Net.WebSockets;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
 using MoodyBlues.Backend.Common;
 using MoodyBlues.Backend.Config;
@@ -71,11 +72,20 @@ public sealed class StreamServer(
             return;
         }
 
+        // A paused project, a suspended owner, a full disk or a full account take no new connections (the handshake enforces the same).
+        StreamCheck check = await CheckAsync(session.ProjectId, previous: null);
+        if (check.Refusal is { } refusal)
+        {
+            context.Response.StatusCode = refusal.Status;
+            await context.Response.WriteAsync(refusal.Message);
+            return;
+        }
+
         using WebSocket socket = await context.WebSockets.AcceptWebSocketAsync();
-        await RunConnectionAsync(socket, session, context.RequestAborted);
+        await RunConnectionAsync(socket, session, check.Limits, context.RequestAborted);
     }
 
-    private async Task RunConnectionAsync(WebSocket socket, Session session, CancellationToken requestAborted)
+    private async Task RunConnectionAsync(WebSocket socket, Session session, EffectiveLimits limits, CancellationToken requestAborted)
     {
         Guid sessionId = session.Id;
         string rawLogFull = paths.SessionFull(session.RawLogPath);
@@ -100,9 +110,6 @@ public sealed class StreamServer(
         var closeReason = RawLogCloseReason.ClientClosed;
         long messages = 0, rejected = 0;
         DateTime lastActivityWrite = DateTime.UtcNow;
-        DateTime sessionDeadline = config.MaxSessionDuration > TimeSpan.Zero
-            ? session.CreatedAtUtc + config.MaxSessionDuration
-            : DateTime.MaxValue;
 
         try
         {
@@ -201,7 +208,7 @@ public sealed class StreamServer(
                 messages++;
                 inactivity.CancelAfter(config.StreamInactivityTimeout);
 
-                if (QuotaExceeded(writer.Length, sessionDeadline) is { } quotaMessage)
+                if (QuotaExceeded(writer.Length, session.CreatedAtUtc, limits) is { } quotaMessage)
                 {
                     ConsoleLog.Warn($"Session {sessionId}: {quotaMessage}; closing the connection.");
                     await CloseOutputAsync(socket, sendLock, WebSocketCloseStatus.PolicyViolation, quotaMessage);
@@ -213,6 +220,19 @@ public sealed class StreamServer(
                 {
                     lastActivityWrite = DateTime.UtcNow;
                     await TouchAsync(sessionId, writer.Length, endedCleanly: false);
+
+                    // Checked here, after the session's size is stored, and not per message: a recording
+                    // that fills the account's storage or the disk is stopped within seconds, and a suspension
+                    // or a changed limit applies to recordings already running.
+                    StreamCheck recheck = await CheckAsync(session.ProjectId, limits);
+                    limits = recheck.Limits;
+                    if (recheck.Refusal is { } stop)
+                    {
+                        ConsoleLog.Warn($"Session {sessionId}: {stop.Message} Closing the connection.");
+                        await CloseOutputAsync(socket, sendLock, WebSocketCloseStatus.PolicyViolation, Truncate(stop.Message));
+                        closeReason = RawLogCloseReason.Error;
+                        break;
+                    }
                 }
             }
         }
@@ -269,15 +289,78 @@ public sealed class StreamServer(
         }
     }
 
-    /// <summary>The reason the session has to stop, or null while it is within its quotas.</summary>
-    private string? QuotaExceeded(long rawLogBytes, DateTime sessionDeadline)
+    /// <summary>The outcome of <see cref="CheckAsync"/>: why the stream must stop (or null) and the owner's limits to apply.</summary>
+    private sealed record StreamCheck((int Status, string Message)? Refusal, EffectiveLimits Limits);
+
+    /// <summary>
+    /// Why the project may not stream right now (recording paused, owner suspended, disk low, account storage full), or null,
+    /// with the owner's effective limits. A failed lookup is not a refusal: a database hiccup must not cut a recording, and
+    /// the limits of the last good lookup (or the defaults) stay in force.
+    /// </summary>
+    private async Task<StreamCheck> CheckAsync(Guid projectId, EffectiveLimits? previous)
     {
-        if (config.MaxSessionRawLogBytes > 0 && rawLogBytes >= config.MaxSessionRawLogBytes)
+        EffectiveLimits limits = previous ?? Limits.Resolve(new AppSettings(), null);
+        try
+        {
+            using IServiceScope scope = scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<MoodyBluesDbContext>();
+            var cache = scope.ServiceProvider.GetRequiredService<IMemoryCache>();
+
+            var project = await db.Projects
+                .Where(p => p.Id == projectId)
+                .Select(p => new
+                {
+                    p.RecordingPaused,
+                    p.UserId,
+                    OwnerSuspended = db.Users.Any(u => u.Id == p.UserId && u.SuspendedAtUtc != null),
+                })
+                .FirstOrDefaultAsync();
+            if (project is null)
+            {
+                return new StreamCheck(null, limits);
+            }
+
+            limits = await Limits.ForUserAsync(db, cache, project.UserId);
+
+            if (project.OwnerSuspended)
+            {
+                return new StreamCheck((StatusCodes.Status403Forbidden, IngestAccess.AccountSuspendedMessage), limits);
+            }
+
+            if (DiskSpace.IsLow(config, limits.MinFreeDiskBytes))
+            {
+                return new StreamCheck((StatusCodes.Status507InsufficientStorage, DiskSpace.LowDiskMessage), limits);
+            }
+
+            if (project.RecordingPaused)
+            {
+                return new StreamCheck((StatusCodes.Status403Forbidden, HandshakeEndpoints.RecordingPausedMessage), limits);
+            }
+
+            if (limits.StorageBytes > 0 && await StorageQuota.UsedByUserAsync(db, project.UserId) >= limits.StorageBytes)
+            {
+                return new StreamCheck((StatusCodes.Status507InsufficientStorage, HandshakeEndpoints.StorageFullMessage), limits);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            ConsoleLog.Error($"Project {projectId}: could not check its recording limits.", ex);
+        }
+
+        return new StreamCheck(null, limits);
+    }
+
+    /// <summary>The reason the session has to stop, or null while it is within its limits.</summary>
+    private static string? QuotaExceeded(long rawLogBytes, DateTime sessionStartedUtc, EffectiveLimits limits)
+    {
+        if (limits.MaxSessionBytes > 0 && rawLogBytes >= limits.MaxSessionBytes)
         {
             return "session size limit reached";
         }
 
-        return DateTime.UtcNow >= sessionDeadline ? "session duration limit reached" : null;
+        return limits.MaxSessionMinutes > 0 && DateTime.UtcNow >= sessionStartedUtc + limits.MaxSessionDuration
+            ? "session duration limit reached"
+            : null;
     }
 
     /// <summary>The new connection's index, or -1 when the session is gone or no longer Recording.</summary>
@@ -317,6 +400,7 @@ public sealed class StreamServer(
             {
                 session.EndedCleanly = true;
                 session.Status = SessionStatus.Queued;
+                ConsoleLog.Info($"Session {sessionId}: ended cleanly, queued for compile.");
             }
 
             await db.SaveChangesAsync();

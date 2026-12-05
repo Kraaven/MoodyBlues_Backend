@@ -1,0 +1,11 @@
+# Runs moodyblues-backup.service every night at 03:00 UTC. Persistent: a run missed while the machine was off happens at boot.
+[Unit]
+Description=Nightly MoodyBlues backup
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 UTC
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

@@ -6,7 +6,7 @@
 # builds the Docker images, and starts Postgres + the backend. Re-run it with
 # the commands below to manage the running stack.
 #
-# Usage: ./deploy.sh [start|stop|restart|reset|logs|status|backup|wipe]
+# Usage: ./deploy.sh [start|stop|restart|reset|logs|status|backup|restore <archive>|wipe]
 #
 #   start    (default) Build (if needed) and start the stack.
 #   stop     Stop the stack; containers/volumes are kept, so 'start' is fast.
@@ -16,8 +16,16 @@
 #            restart" command. Keeps all data.
 #   logs     Tail logs from both containers.
 #   status   Show container status.
-#   backup   Dump the database and archive the scene/session files into
-#            ./backups/<timestamp>/ (see README "Backup and restore").
+#   backup   Dump the database and archive the scene/session files into one
+#            age-encrypted archive ./backups/moodyblues-<timestamp>.tar.age,
+#            optionally copy it off the machine with rclone, prune old local
+#            copies (7 daily + 4 weekly) and record the time for /health.
+#            Needs MOODYBLUES_BACKUP_AGE_RECIPIENT. Meant to run nightly from
+#            deploy/moodyblues-backup.timer (see README "Backup and restore").
+#   restore <archive>
+#            Restore an encrypted backup into the LOCAL stack, replacing its
+#            data. For restore drills and disaster recovery; asks you to type
+#            'restore' ('--yes' skips the question).
 #   wipe     DELETES ALL DATA (database, scenes, sessions) and starts a fresh,
 #            empty stack. Asks you to type 'wipe'; './deploy.sh wipe --yes'
 #            skips the question for scripts. Run 'backup' first if unsure.
@@ -52,6 +60,8 @@ compose() {
 }
 
 cmd_start() {
+    # The backend mounts backups/status read-only; create it as ourselves first, or Docker creates it as root.
+    mkdir -p "$REPO_ROOT/backups/status"
     echo "Building and starting the stack..."
     compose up -d --build
     compose ps
@@ -66,6 +76,7 @@ cmd_stop() {
 cmd_reset() {
     echo "Stopping the stack..."
     compose down
+    mkdir -p "$REPO_ROOT/backups/status"
     echo "Pulling latest changes..."
     (cd "$REPO_ROOT" && git fetch origin && git pull --ff-only)
     echo "Rebuilding and starting the stack..."
@@ -81,17 +92,82 @@ cmd_status() {
     compose ps
 }
 
-# Writes backups/<UTC timestamp>/ next to the repo: db.dump (pg_dump custom format) and
-# files.tar.gz (the scenes and sessions volumes). The stack keeps running. The database is dumped
-# first, so files written in between are at worst extra files the database does not know about;
-# restoring never leaves the database pointing at missing files from before the dump. README
-# "Backup and restore" has the restore steps.
+# backup.env (next to this script, optional, git-ignored) is read before anything else, so the systemd unit and a
+# manual run see the same settings:
+#   MOODYBLUES_BACKUP_AGE_RECIPIENT  age public key ("age1...") the archive is encrypted to. Required: backups hold
+#                                    emails and password hashes, so an unencrypted archive is never written or uploaded.
+#   MOODYBLUES_BACKUP_REMOTE         optional rclone destination, e.g. "oci-backup:moodyblues" (an Oracle Object Storage
+#                                    remote configured with 'rclone config'). Unset: the backup stays on this machine only.
+#   MOODYBLUES_BACKUP_AGE_IDENTITY   restore only: path to the age private key file.
+load_backup_env() {
+    if [ -f "$REPO_ROOT/backup.env" ]; then
+        set -a
+        # shellcheck disable=SC1091
+        . "$REPO_ROOT/backup.env"
+        set +a
+    fi
+}
+
+BACKUP_PREFIX="moodyblues-"
+BACKUP_SUFFIX=".tar.age"
+
+# Keeps the 7 newest backups (daily) plus the newest backup of each of the 4 most recent ISO weeks (weekly); deletes the
+# other local archives. Names sort chronologically, so "newest" is just the sort order. Only files named like a backup
+# are touched.
+prune_backups() {
+    local dir="$1" file name day week kept=0 weeks_seen="" weeks=0
+    local -a all=()
+    while IFS= read -r file; do all+=("$file"); done < <(
+        find "$dir" -maxdepth 1 -type f -name "${BACKUP_PREFIX}*${BACKUP_SUFFIX}" | sort -r)
+
+    for file in "${all[@]}"; do
+        name="$(basename "$file")"
+        day="${name#"$BACKUP_PREFIX"}"; day="${day:0:8}"
+        week="$(date -u -d "$day" +%G-%V 2>/dev/null || echo "$day")"
+        if [ "$kept" -lt 7 ]; then
+            kept=$((kept + 1))
+            case " $weeks_seen " in *" $week "*) ;; *) weeks_seen="$weeks_seen $week"; weeks=$((weeks + 1)) ;; esac
+            continue
+        fi
+        case " $weeks_seen " in
+            *" $week "*) rm -f -- "$file"; echo "Pruned $name" ;;
+            *)
+                if [ "$weeks" -lt 4 ]; then
+                    weeks_seen="$weeks_seen $week"; weeks=$((weeks + 1))
+                else
+                    rm -f -- "$file"; echo "Pruned $name"
+                fi
+                ;;
+        esac
+    done
+}
+
+# One encrypted archive, backups/moodyblues-<UTC timestamp>.tar.age, holding db.dump (pg_dump custom format) and
+# files.tar.gz (the scenes and sessions volumes). The stack keeps running. The database is dumped first, so files
+# written in between are at worst extra files the database does not know about. The plain pieces exist only in a
+# mode-700 staging folder that is removed on exit; only the encrypted archive stays or leaves the machine. After a
+# successful run backups/status/last-backup holds the finish time; the backend reads it (MOODYBLUES_BACKUP_STATUS_FILE)
+# and emails the admin when it gets older than 26 hours, so this script emails nothing itself.
 cmd_backup() {
-    local stamp dir backend
+    load_backup_env
+    if [ -z "${MOODYBLUES_BACKUP_AGE_RECIPIENT:-}" ]; then
+        echo "MOODYBLUES_BACKUP_AGE_RECIPIENT is not set: refusing to write an unencrypted backup." >&2
+        echo "Generate a key pair with 'age-keygen', keep the private key off this machine, and put the public key" >&2
+        echo "('age1...') in backup.env or the environment. See README \"Backup and restore\"." >&2
+        exit 1
+    fi
+    command -v age >/dev/null || { echo "'age' is not installed." >&2; exit 1; }
+    if [ -n "${MOODYBLUES_BACKUP_REMOTE:-}" ]; then
+        command -v rclone >/dev/null || { echo "MOODYBLUES_BACKUP_REMOTE is set but 'rclone' is not installed." >&2; exit 1; }
+    fi
+
+    local stamp root stage archive backend
     stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-    dir="$REPO_ROOT/backups/$stamp"
-    mkdir -p "$dir"
-    chmod 700 "$REPO_ROOT/backups" "$dir"
+    root="$REPO_ROOT/backups"
+    archive="$root/${BACKUP_PREFIX}${stamp}${BACKUP_SUFFIX}"
+    mkdir -p "$root" "$root/status"
+    chmod 700 "$root"
+    chmod 755 "$root/status" # the backend container reads last-backup through a read-only mount
 
     backend="$(compose ps -aq backend)"
     if [ -z "$backend" ]; then
@@ -99,16 +175,94 @@ cmd_backup() {
         exit 1
     fi
 
+    stage="$(mktemp -d "$root/.stage-XXXXXX")"
+    trap 'rm -rf "$stage"; rm -f "$archive.partial"' EXIT
+    chmod 700 "$stage"
+
     echo "Dumping the database..."
-    compose exec -T db pg_dump -U moodyblues -d moodyblues --format=custom > "$dir/db.dump"
+    compose exec -T db pg_dump -U moodyblues -d moodyblues --format=custom > "$stage/db.dump"
 
     echo "Archiving scene and session files..."
-    docker run --rm --volumes-from "$backend" -v "$dir":/backup alpine \
+    docker run --rm --volumes-from "$backend" -v "$stage":/backup alpine \
         tar czf /backup/files.tar.gz -C /app/data scenes sessions
 
-    chmod 600 "$dir"/*
-    echo "Backup written to $dir:"
-    ls -lh "$dir"
+    echo "Encrypting..."
+    tar cf - -C "$stage" db.dump files.tar.gz | age -r "$MOODYBLUES_BACKUP_AGE_RECIPIENT" -o "$archive.partial"
+    mv "$archive.partial" "$archive"
+    chmod 600 "$archive"
+    rm -rf "$stage"
+
+    if [ -n "${MOODYBLUES_BACKUP_REMOTE:-}" ]; then
+        echo "Uploading to $MOODYBLUES_BACKUP_REMOTE ..."
+        rclone copy "$archive" "$MOODYBLUES_BACKUP_REMOTE"
+    fi
+
+    prune_backups "$root"
+
+    # Written last and atomically: its age is the "backup is overdue" signal, so it must only move on full success.
+    date -u +%Y-%m-%dT%H:%M:%SZ > "$root/status/last-backup.tmp"
+    mv "$root/status/last-backup.tmp" "$root/status/last-backup"
+    chmod 644 "$root/status/last-backup"
+
+    echo "Backup written to $archive"
+    ls -lh "$archive"
+}
+
+# Restores an encrypted backup into THIS machine's stack, replacing its database and files; used for the restore drill
+# (README) and for recovery on a new machine. Needs the age private key file (MOODYBLUES_BACKUP_AGE_IDENTITY).
+cmd_restore() {
+    load_backup_env
+    local archive="${2:-}" yes="${3:-}"
+    if [ -z "$archive" ] || [ ! -f "$archive" ]; then
+        echo "Usage: $0 restore <backup archive .tar.age> [--yes]" >&2
+        exit 1
+    fi
+    local identity="${MOODYBLUES_BACKUP_AGE_IDENTITY:-}"
+    if [ -z "$identity" ] || [ ! -f "$identity" ]; then
+        echo "Set MOODYBLUES_BACKUP_AGE_IDENTITY to the age private key file that matches the backup's recipient." >&2
+        exit 1
+    fi
+    command -v age >/dev/null || { echo "'age' is not installed." >&2; exit 1; }
+
+    cat <<MSG
+This REPLACES the database and every scene and session file of the stack in
+$REPO_ROOT with the contents of $archive.
+MSG
+    if [ "$yes" != "--yes" ]; then
+        local answer
+        read -r -p "Type 'restore' to continue: " answer
+        [ "$answer" = "restore" ] || { echo "Aborted; nothing was changed."; exit 1; }
+    fi
+
+    local work
+    work="$(mktemp -d "${TMPDIR:-/tmp}/moodyblues-restore-XXXXXX")"
+    chmod 700 "$work"
+    trap 'rm -rf "$work"' EXIT
+
+    echo "Decrypting..."
+    age -d -i "$identity" "$archive" | tar xf - -C "$work"
+    [ -f "$work/db.dump" ] && [ -f "$work/files.tar.gz" ] || { echo "The archive does not contain db.dump and files.tar.gz." >&2; exit 1; }
+
+    echo "Making sure the containers and volumes exist..."
+    compose up -d --no-start backend
+    compose up -d db
+    compose stop backend >/dev/null 2>&1 || true
+    until compose exec -T db pg_isready -U moodyblues -d moodyblues >/dev/null 2>&1; do sleep 1; done
+
+    echo "Restoring the database..."
+    compose exec -T db pg_restore -U moodyblues -d moodyblues --clean --if-exists --no-owner < "$work/db.dump"
+
+    echo "Restoring scene and session files..."
+    local backend
+    backend="$(compose ps -aq backend)"
+    # 1654 is the UID of the non-root 'app' user the .NET image runs the server as.
+    docker run --rm --volumes-from "$backend" -v "$work":/backup alpine \
+        sh -c 'rm -rf /app/data/scenes/* /app/data/sessions/* && tar xzf /backup/files.tar.gz -C /app/data && chown -R 1654:1654 /app/data'
+
+    echo "Starting the backend..."
+    compose up -d backend
+    compose ps
+    echo "Restored from $archive."
 }
 
 # Removes the stack's named volumes (moodyblues-db-data, moodyblues-scenes, moodyblues-sessions;
@@ -148,9 +302,10 @@ case "${1:-start}" in
     logs)    cmd_logs ;;
     status)  cmd_status ;;
     backup)  cmd_backup ;;
+    restore) cmd_restore "$@" ;;
     wipe)    cmd_wipe "$@" ;;
     *)
-        echo "Usage: $0 {start|stop|restart|reset|logs|status|backup|wipe [--yes]}" >&2
+        echo "Usage: $0 {start|stop|restart|reset|logs|status|backup|restore <archive> [--yes]|wipe [--yes]}" >&2
         exit 1
         ;;
 esac

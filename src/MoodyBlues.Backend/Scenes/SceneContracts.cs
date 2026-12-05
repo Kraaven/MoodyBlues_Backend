@@ -28,7 +28,6 @@ public sealed record SceneVersionResponse(
     long SizeBytes,
     SceneProcessingStatus ProcessingStatus,
     string? ErrorMessage,
-    int SkippedMeshCount,
     int TrackedObjectCount,
     int SessionCount,
     long SessionBytes);

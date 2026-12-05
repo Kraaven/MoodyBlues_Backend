@@ -63,7 +63,12 @@ public sealed class SceneRegistry
 
     public static SceneRegistry BuildFromGlb(string glbPath)
     {
-        ModelRoot model = ModelRoot.Load(glbPath, new ReadSettings { Validation = SharpGLTF.Validation.ValidationMode.Skip });
+        // Read from a stream, not by path: ModelRoot.Load(path) resolves buffer and image URIs relative to the
+        // file, and an uploaded GLB is untrusted (a URI naming a file would load it from disk). ReadGLB(stream)
+        // has no file to resolve against, and throws NotSupportedException for any URI that is not a data: URI
+        // (verified against SharpGLTF 1.0.7 in SceneRegistryTests).
+        using var stream = new FileStream(glbPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        ModelRoot model = ModelRoot.ReadGLB(stream, new ReadSettings { Validation = SharpGLTF.Validation.ValidationMode.Skip });
 
         if (model.LogicalNodes.Count > MaxNodes)
         {

@@ -177,8 +177,8 @@ public static class SceneEndpoints
 
     /// <summary>
     /// Streams one revision's GLB (no ownership check: callers authorize first); shared with the
-    /// public share route. The optimized file goes out as its pre-gzipped copy when the client
-    /// accepts gzip.
+    /// public share route. The stored compressed file (brotli for the optimized GLB, gzip for the original upload)
+    /// goes out as it is when the client accepts that encoding, and decoded otherwise.
     /// </summary>
     internal static async Task<IResult> ServeRevisionAsync(
         Guid projectId,
@@ -194,44 +194,41 @@ public static class SceneEndpoints
             return Results.NotFound("That scene revision was never uploaded.");
         }
 
-        string? optimized = revision is { Status: SceneProcessingStatus.Ready, OptimizedGlbPath: not null }
-            ? paths.SceneFull(revision.OptimizedGlbPath)
-            : null;
-        string fullPath = optimized is not null && File.Exists(optimized) ? optimized : paths.SceneFull(revision.RawGlbPath);
+        bool optimizedReady = revision is { Status: SceneProcessingStatus.Ready, OptimizedGlbPath: not null } &&
+                              File.Exists(paths.SceneFull(revision.OptimizedGlbPath));
+        string storedPath = optimizedReady ? paths.SceneFull(revision.OptimizedGlbPath!) : paths.SceneFull(revision.RawGlbPath);
+        long decodedLength = optimizedReady ? revision.OptimizedDecodedSizeBytes ?? 0 : revision.RawDecodedSizeBytes;
 
-        if (!File.Exists(fullPath))
+        if (!File.Exists(storedPath))
         {
-            ConsoleLog.Error($"Scene download: file missing on disk for {projectId}/{sceneId}/{revisionHash}: {fullPath}");
+            ConsoleLog.Error($"Scene download: file missing on disk for {projectId}/{sceneId}/{revisionHash}: {storedPath}");
             return Results.NotFound("Scene file is not on disk.");
         }
 
-        httpContext.Response.Headers[DecodedLengthHeader] = new FileInfo(fullPath).Length.ToString(CultureInfo.InvariantCulture);
-        bool isOptimized = optimized is not null && fullPath == optimized;
-        if (!isOptimized)
+        // Content-Length is the stored size (or absent when decoding on the fly), hence the decoded-length header for the viewer's progress.
+        if (decodedLength > 0)
         {
-            return Results.File(fullPath, "model/gltf-binary", $"{sceneId}.glb", enableRangeProcessing: true);
+            httpContext.Response.Headers[DecodedLengthHeader] = decodedLength.ToString(CultureInfo.InvariantCulture);
         }
 
         // Only cache once the optimized file is being served; before that the response changes.
-        httpContext.Response.Headers.CacheControl = "private, max-age=31536000, immutable";
-
-        string gzipPath = Path.Combine(Path.GetDirectoryName(fullPath)!, StoragePaths.OptimizedGlbGzipFile);
-        if (!File.Exists(gzipPath))
+        if (optimizedReady)
         {
-            return Results.File(fullPath, "model/gltf-binary", $"{sceneId}.glb", enableRangeProcessing: true);
+            httpContext.Response.Headers.CacheControl = "private, max-age=31536000, immutable";
         }
 
         httpContext.Response.Headers.Append(HeaderNames.Vary, HeaderNames.AcceptEncoding);
-        if (!AcceptEncoding.Accepts(httpContext.Request, "gzip"))
+        string encoding = GlbStorage.EncodingOf(storedPath);
+        if (AcceptEncoding.Accepts(httpContext.Request, encoding))
         {
-            return Results.File(fullPath, "model/gltf-binary", $"{sceneId}.glb", enableRangeProcessing: true);
+            // The stored bytes as they are, like the replay file: the browser decodes them, so the viewer still reads plain GLB
+            // bytes. A byte range into compressed bytes means nothing to the client, so none is offered.
+            httpContext.Response.Headers.ContentEncoding = encoding;
+            return Results.File(storedPath, "model/gltf-binary", $"{sceneId}.glb", enableRangeProcessing: false);
         }
 
-        // The pre-gzipped copy, like the replay file: the browser decodes it, so the viewer still
-        // reads plain GLB bytes. Content-Length is the gzip size, hence DecodedLengthHeader. A byte
-        // range into the compressed bytes means nothing to the client, so none is offered.
-        httpContext.Response.Headers.ContentEncoding = "gzip";
-        return Results.File(gzipPath, "model/gltf-binary", $"{sceneId}.glb", enableRangeProcessing: false);
+        // A client that cannot decode it gets the plain GLB, decoded as it is sent.
+        return Results.Stream(GlbStorage.OpenDecoded(storedPath), "model/gltf-binary", $"{sceneId}.glb");
     }
 
     /// <summary>
@@ -273,7 +270,6 @@ public static class SceneEndpoints
                 r.ServableSizeBytes,
                 r.Status,
                 r.ErrorMessage,
-                r.SkippedMeshCount,
                 r.TrackedObjectCount,
                 stats?.Count ?? 0,
                 stats?.Bytes ?? 0);
@@ -281,7 +277,7 @@ public static class SceneEndpoints
 
         var known = revisions.Select(r => r.Hash).ToHashSet(StringComparer.Ordinal);
         int awaiting = sessionStats.Where(s => !known.Contains(s.Hash)).Sum(s => s.Count);
-        long total = revisions.Sum(r => r.RawSizeBytes + (r.OptimizedSizeBytes ?? 0) + (r.OptimizedGzipSizeBytes ?? 0)) + sessionStats.Sum(s => s.Bytes);
+        long total = revisions.Sum(r => r.RawSizeBytes + (r.OptimizedSizeBytes ?? 0)) + sessionStats.Sum(s => s.Bytes);
 
         SceneRevision? current = revisions.FirstOrDefault(r => r.Hash == scene.LatestHash);
         return new SceneDetailResponse(

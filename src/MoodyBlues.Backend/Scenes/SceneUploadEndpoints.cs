@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 using MoodyBlues.Backend.Common;
 using MoodyBlues.Backend.Config;
 using MoodyBlues.Backend.Data;
@@ -12,10 +13,9 @@ using MoodyBlues.Backend.Storage;
 namespace MoodyBlues.Backend.Scenes;
 
 /// <summary>
-/// <c>POST /scenes/{sceneId}?sceneHash=</c> (the project comes from the ingest key): a Unity client or the Unity editor
+/// <c>POST /scenes/{sceneId}?sceneHash=</c> (the project comes from the upload key): a Unity client or the Unity editor
 /// uploading the GLB of a scene version the server does not have (Unity Spec 13.3). The body is
-/// the .glb, usually gzip-encoded. An optional <c>X-MoodyBlues-Skipped-Meshes</c> header reports
-/// how many meshes a runtime export could not read.
+/// the .glb, usually gzip-encoded.
 ///
 /// Versions are immutable: if this hash is already stored, the upload is accepted and ignored.
 /// Each upload writes its own file, and only the upload whose database row is inserted keeps it,
@@ -24,8 +24,6 @@ namespace MoodyBlues.Backend.Scenes;
 /// </summary>
 public static class SceneUploadEndpoints
 {
-    public const string SkippedMeshesHeader = "X-MoodyBlues-Skipped-Meshes";
-
     private const int MaxVersionAttempts = 5;
 
     public static void Map(WebApplication app)
@@ -40,7 +38,8 @@ public static class SceneUploadEndpoints
         MoodyBluesDbContext db,
         ServerConfig config,
         StoragePaths paths,
-        SceneWorkSignal signal)
+        SceneWorkSignal signal,
+        IMemoryCache cache)
     {
         string? sceneHash = request.Query["sceneHash"];
 
@@ -49,7 +48,7 @@ public static class SceneUploadEndpoints
             return invalid;
         }
 
-        (IngestProject? project, IResult? denied) = await IngestAccess.ResolveAsync(db, request);
+        (IngestProject? project, IResult? denied) = await IngestAccess.ResolveAsync(db, request, ProjectKeyKind.Upload);
         if (denied is not null)
         {
             return denied;
@@ -62,23 +61,26 @@ public static class SceneUploadEndpoints
             return Results.Ok(); // already have this version; versions never change
         }
 
-        if (config.MaxRevisionsPerScene > 0 &&
-            await db.SceneRevisions.CountAsync(r => r.ProjectId == projectId && r.SceneId == sceneId) >= config.MaxRevisionsPerScene)
+        EffectiveLimits limits = await Limits.ForUserAsync(db, cache, project.UserId);
+
+        if (limits.MaxRevisionsPerScene > 0 &&
+            await db.SceneRevisions.CountAsync(r => r.ProjectId == projectId && r.SceneId == sceneId) >= limits.MaxRevisionsPerScene)
         {
             return Results.Problem(
-                $"This scene already has {config.MaxRevisionsPerScene} stored versions. Delete archived versions in the dashboard to upload more.",
+                $"This scene already has {limits.MaxRevisionsPerScene} stored versions. Delete archived versions in the dashboard to upload more.",
                 statusCode: StatusCodes.Status507InsufficientStorage);
         }
 
-        if (config.MaxStoragePerProjectBytes > 0 &&
-            await StorageQuota.UsedBytesAsync(db, projectId) >= config.MaxStoragePerProjectBytes)
+        if (DiskSpace.IsLow(config, limits.MinFreeDiskBytes))
         {
-            return Results.Problem(
-                "This project has reached its storage limit. Delete archived versions or old sessions in the dashboard.",
-                statusCode: StatusCodes.Status507InsufficientStorage);
+            return Results.Problem(DiskSpace.LowDiskMessage, statusCode: StatusCodes.Status507InsufficientStorage);
         }
 
-        int skippedMeshes = int.TryParse(request.Headers[SkippedMeshesHeader], out int skipped) && skipped > 0 ? skipped : 0;
+        long usedBytes = await StorageQuota.UsedByUserAsync(db, project.UserId);
+        if (limits.StorageBytes > 0 && usedBytes >= limits.StorageBytes)
+        {
+            return Results.Problem(HandshakeEndpoints.StorageFullMessage, statusCode: StatusCodes.Status507InsufficientStorage);
+        }
 
         // The size cap is enforced on the decompressed stream we actually read, which is what
         // protects the disk from a gzip bomb. Kestrel's own limit is lifted for this request.
@@ -87,16 +89,19 @@ public static class SceneUploadEndpoints
             sizeFeature.MaxRequestBodySize = null;
         }
 
-        // A file per upload, so a concurrent upload of the same hash cannot replace this one.
+        // A file per upload, so a concurrent upload of the same hash cannot replace this one. The body is written as a plain
+        // temporary file first (the checks below read it), then replaced by its gzip copy, the only file kept.
         string dir = StoragePaths.SceneRevisionDir(projectId, sceneId, sceneHash!);
-        string rawRelative = Path.Combine(dir, $"raw-{Guid.NewGuid():N}.glb");
+        string unique = Guid.NewGuid().ToString("N");
+        string plainFull = paths.SceneFull(Path.Combine(dir, $".upload-{unique}.glb"));
+        string rawRelative = Path.Combine(dir, $"raw-{unique}.glb.gz");
         string rawFull = paths.SceneFull(rawRelative);
 
         long written = 0;
         bool tooLarge = false, notGlb = false;
         try
         {
-            await StoragePaths.WriteAtomicAsync(rawFull, async output =>
+            await StoragePaths.WriteAtomicAsync(plainFull, async output =>
             {
                 var buffer = new byte[81920];
                 var magic = new byte[4];
@@ -118,7 +123,7 @@ public static class SceneUploadEndpoints
                     }
 
                     written += read;
-                    if (written > config.MaxSceneUploadBytes)
+                    if (limits.MaxSceneUploadBytes > 0 && written > limits.MaxSceneUploadBytes)
                     {
                         tooLarge = true;
                         throw new InvalidDataException("too large");
@@ -143,8 +148,34 @@ public static class SceneUploadEndpoints
             return Results.BadRequest("The body is not a binary glTF (.glb) file.");
         }
 
+        // The file is on disk now, so its real size is known: the account's storage limit counts it too, or one upload could
+        // overshoot the limit by the whole size cap.
+        if (limits.StorageBytes > 0 && usedBytes + written > limits.StorageBytes)
+        {
+            TryDelete(plainFull);
+            return Results.Problem(HandshakeEndpoints.StorageFullMessage, statusCode: StatusCodes.Status507InsufficientStorage);
+        }
+
+        // Nothing may point outside the file: the optimizer and the registry reader would otherwise load
+        // whatever file a buffer or image URI names, and embed it in the stored scene.
+        if (GlbExternalReferences.FindProblem(plainFull) is { } problem)
+        {
+            TryDelete(plainFull);
+            return Results.BadRequest(problem);
+        }
+
         // Best effort: a GLB without a readable scene name is still a valid upload.
-        string? unityName = GlbSceneName.TryReadFile(rawFull);
+        string? unityName = GlbSceneName.TryReadFile(plainFull);
+
+        long stored;
+        try
+        {
+            stored = await GlbStorage.CompressRawAsync(plainFull, rawFull);
+        }
+        finally
+        {
+            TryDelete(plainFull);
+        }
 
         for (int attempt = 0; attempt < MaxVersionAttempts; attempt++)
         {
@@ -180,9 +211,9 @@ public static class SceneUploadEndpoints
                 SceneId = sceneId,
                 Hash = sceneHash!,
                 Version = version,
-                SkippedMeshCount = skippedMeshes,
                 RawGlbPath = rawRelative,
-                RawSizeBytes = written,
+                RawSizeBytes = stored,
+                RawDecodedSizeBytes = written,
                 Status = SceneProcessingStatus.Pending,
                 CreatedAtUtc = now,
             });
@@ -203,7 +234,6 @@ public static class SceneUploadEndpoints
                 signal.Signal.Notify();
                 ConsoleLog.Info(
                     $"Scene upload: project={projectId} scene={sceneId} v{version} hash={sceneHash![..8]} bytes={written}" +
-                    (skippedMeshes > 0 ? $" skippedMeshes={skippedMeshes}" : "") +
                     (waiting.Count > 0 ? $", {waiting.Count} waiting session(s) queued" : ""));
                 return Results.Ok();
             }

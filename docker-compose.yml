@@ -46,20 +46,35 @@ services:
       MOODYBLUES_PUBLIC_PORT: "443"
       MOODYBLUES_DB_CONNECTION: "Host=db;Port=5432;Database=moodyblues;Username=moodyblues;Password=${MOODYBLUES_DB_PASSWORD}"
       MOODYBLUES_JWT_SECRET: "${MOODYBLUES_JWT_SECRET:?Set MOODYBLUES_JWT_SECRET in a .env file to a random secret of 32+ bytes}"
+      # Encrypts the stored project keys; separate from the JWT secret so one leaking does not expose the other.
+      MOODYBLUES_KEY_ENCRYPTION_SECRET: "${MOODYBLUES_KEY_ENCRYPTION_SECRET:?Set MOODYBLUES_KEY_ENCRYPTION_SECRET in a .env file to a random secret of 32+ bytes}"
       MOODYBLUES_CORS_ORIGIN: "${MOODYBLUES_CORS_ORIGIN:?Set MOODYBLUES_CORS_ORIGIN in a .env file to the dashboard's origin(s)}"
       # The proxy sets X-Forwarded-For; trust it so rate limits apply per real client IP.
-      # Safe only because this container is reachable solely through the proxy.
+      # Only the proxy named below is believed, not every container on the shared network.
       MOODYBLUES_TRUST_FORWARDED_HEADERS: "true"
-      # Verification email (README "Email"). Empty = off: without SMTP_HOST, codes go to the log.
-      MOODYBLUES_SMTP_HOST: "${MOODYBLUES_SMTP_HOST:-}"
+      MOODYBLUES_TRUSTED_PROXIES: "${MOODYBLUES_TRUSTED_PROXIES:?Set MOODYBLUES_TRUSTED_PROXIES to the reverse proxy container name, e.g. npm-proxy-1}"
+      # Use the CF-Connecting-IP header as the client address. Turn on ONLY when Cloudflare is in front
+      # and the origin accepts traffic from Cloudflare's IP ranges alone (README "Rate limiting").
+      MOODYBLUES_TRUST_CLOUDFLARE: "${MOODYBLUES_TRUST_CLOUDFLARE:-}"
+      # The one admin account (README "Admin"). The account is created at startup with this password if it does not
+      # exist yet; every admin sign-in also needs a code emailed to this address. Limits are edited in the admin dashboard.
+      MOODYBLUES_ADMIN_EMAIL: "${MOODYBLUES_ADMIN_EMAIL:-Support.Moody.Blues@gmail.com}"
+      MOODYBLUES_ADMIN_PASSWORD: "${MOODYBLUES_ADMIN_PASSWORD:-}"
+      # Verification email (README "Email"). Required: the server refuses to start over https without SMTP_HOST.
+      MOODYBLUES_SMTP_HOST: "${MOODYBLUES_SMTP_HOST:?Set MOODYBLUES_SMTP_HOST in a .env file; the server will not start over https without it}"
       MOODYBLUES_SMTP_PORT: "${MOODYBLUES_SMTP_PORT:-}"
       MOODYBLUES_SMTP_USER: "${MOODYBLUES_SMTP_USER:-}"
       MOODYBLUES_SMTP_PASSWORD: "${MOODYBLUES_SMTP_PASSWORD:-}"
       MOODYBLUES_SMTP_FROM: "${MOODYBLUES_SMTP_FROM:-}"
       MOODYBLUES_SMTP_SECURITY: "${MOODYBLUES_SMTP_SECURITY:-}"
+      # Written by "deploy.sh backup" (backups/status/last-backup, mounted read-only below). The backend reads it for /health,
+      # the admin overview and the "backup overdue" alert to the admin.
+      MOODYBLUES_BACKUP_STATUS_FILE: "/app/backup-status/last-backup"
     volumes:
       - moodyblues-scenes:/app/data/scenes
       - moodyblues-sessions:/app/data/sessions
+      # Only the status folder, never the archives: the timestamp file is replaced on every backup, which a single-file mount would not follow.
+      - ./backups/status:/app/backup-status:ro
     networks:
       default: {} # talks to `db`
       proxy:

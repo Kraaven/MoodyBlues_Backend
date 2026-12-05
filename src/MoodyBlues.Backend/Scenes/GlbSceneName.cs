@@ -36,36 +36,42 @@ public static class GlbSceneName
     {
         try
         {
-            Span<byte> header = stackalloc byte[20]; // 12-byte GLB header + the first chunk's length and type
-            if (!ReadExactly(stream, header))
-            {
-                return null;
-            }
-
-            if (!header[..4].SequenceEqual("glTF"u8))
-            {
-                return null;
-            }
-
-            uint chunkLength = BinaryPrimitives.ReadUInt32LittleEndian(header[12..]);
-            uint chunkType = BinaryPrimitives.ReadUInt32LittleEndian(header[16..]);
-            if (chunkType != JsonChunkType || chunkLength == 0 || chunkLength > MaxJsonChunkBytes)
-            {
-                return null;
-            }
-
-            var json = new byte[chunkLength];
-            if (!ReadExactly(stream, json))
-            {
-                return null;
-            }
-
-            return NameFrom(json);
+            byte[]? json = TryReadJsonChunk(stream);
+            return json is null ? null : NameFrom(json);
         }
         catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException or ArgumentException)
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// The glTF JSON chunk of a GLB, or null when the stream is not a GLB, its first chunk is not JSON, or the
+    /// chunk is empty, truncated or larger than <see cref="MaxJsonChunkBytes"/>. Only the headers and that
+    /// chunk are read, never the binary payload.
+    /// </summary>
+    public static byte[]? TryReadJsonChunk(Stream stream)
+    {
+        Span<byte> header = stackalloc byte[20]; // 12-byte GLB header + the first chunk's length and type
+        if (!ReadExactly(stream, header))
+        {
+            return null;
+        }
+
+        if (!header[..4].SequenceEqual("glTF"u8))
+        {
+            return null;
+        }
+
+        uint chunkLength = BinaryPrimitives.ReadUInt32LittleEndian(header[12..]);
+        uint chunkType = BinaryPrimitives.ReadUInt32LittleEndian(header[16..]);
+        if (chunkType != JsonChunkType || chunkLength == 0 || chunkLength > MaxJsonChunkBytes)
+        {
+            return null;
+        }
+
+        var json = new byte[chunkLength];
+        return ReadExactly(stream, json) ? json : null;
     }
 
     private static string? NameFrom(byte[] json)
