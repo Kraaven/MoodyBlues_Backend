@@ -49,6 +49,9 @@ services:
       # Encrypts the stored project keys; separate from the JWT secret so one leaking does not expose the other.
       MOODYBLUES_KEY_ENCRYPTION_SECRET: "${MOODYBLUES_KEY_ENCRYPTION_SECRET:?Set MOODYBLUES_KEY_ENCRYPTION_SECRET in a .env file to a random secret of 32+ bytes}"
       MOODYBLUES_CORS_ORIGIN: "${MOODYBLUES_CORS_ORIGIN:?Set MOODYBLUES_CORS_ORIGIN in a .env file to the dashboard's origin(s)}"
+      # SameSite of the dashboard cookies (README "Configuration"). Set Lax when the dashboard and API share a
+      # registrable domain (e.g. moodyblues.kraaven.net + moodyblues-api.kraaven.net); empty means None over https.
+      MOODYBLUES_COOKIE_SAMESITE: "${MOODYBLUES_COOKIE_SAMESITE:-}"
       # The proxy sets X-Forwarded-For; trust it so rate limits apply per real client IP.
       # Only the proxy named below is believed, not every container on the shared network.
       MOODYBLUES_TRUST_FORWARDED_HEADERS: "true"

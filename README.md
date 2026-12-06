@@ -71,7 +71,8 @@ MOODYBLUES_CORS_ORIGIN=https://your-dashboard.example.com
 MOODYBLUES_ADMIN_EMAIL=Support.Moody.Blues@gmail.com   # the one admin account (this is the default); sign-in codes are emailed here
 MOODYBLUES_ADMIN_PASSWORD=<strong, unique password>    # required while the admin account does not exist yet; NOT the SMTP/Gmail app password
 MOODYBLUES_SMTP_HOST=smtp.example.com             # required over https; see "Email" for the other SMTP variables
-# Optional: Lax when the dashboard is on the same site as the API (see "Dashboard sign-in")
+# Optional: Lax when the dashboard and API are on the same site, e.g. moodyblues.example.com + moodyblues-api.example.com
+# (default: None over https; see "Dashboard sign-in")
 # MOODYBLUES_COOKIE_SAMESITE=Lax
 ```
 
