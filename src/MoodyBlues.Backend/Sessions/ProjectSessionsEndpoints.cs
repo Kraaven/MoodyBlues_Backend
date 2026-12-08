@@ -23,7 +23,7 @@ public static class ProjectSessionsEndpoints
     /// <summary>The most ids one bulk delete accepts.</summary>
     public const int MaxBulkDelete = 200;
 
-    private static readonly string[] SortKeys = ["created", "duration", "status", "scene", "warnings", "errors", "label", "build"];
+    private static readonly string[] SortKeys = ["created", "duration", "warnings", "errors", "label", "build"];
 
     public static void Map(WebApplication app)
     {
@@ -33,22 +33,23 @@ public static class ProjectSessionsEndpoints
     }
 
     /// <summary>
-    /// The query string of the list. <c>from</c>/<c>to</c> bound the recording time (inclusive); the duration bounds are in seconds; <c>shared</c> means
-    /// the public link is on; <c>hasIssues</c> means at least one warning or error log; <c>tag</c> matches one tag exactly (case-insensitive);
-    /// <c>search</c> looks (case-insensitively, as a substring) in label, build version, platform, Unity version and scene name, and for a whole tag. <c>sort</c> is one of
-    /// created (default), duration, status, scene, warnings, errors, label, build; <c>dir</c> is asc or desc (default desc).
+    /// The query string of the list. <c>sceneId</c> limits to one scene; <c>hash</c> limits to the recordings made in one scene version (its scene hash);
+    /// <c>waiting=true</c> limits to recordings whose scene hash has no uploaded version yet ("waiting for upload"), and cannot be combined with
+    /// <c>hash</c> (400). <c>from</c>/<c>to</c> bound the recording time (inclusive); the duration bounds are in seconds; <c>shared</c> means the public
+    /// link is on; <c>hasIssues</c> means at least one warning or error log; <c>tag</c> matches one tag exactly (case-insensitive). Failed recordings are
+    /// never listed. <c>sort</c> is one of created (default), duration, warnings, errors, label, build; <c>dir</c> is asc or desc (default desc).
     /// </summary>
     public sealed record Query(
         string? SceneId = null,
+        string? Hash = null,
+        bool? Waiting = null,
         DateTime? From = null,
         DateTime? To = null,
         double? MinDurationSec = null,
         double? MaxDurationSec = null,
-        SessionStatus? Status = null,
         bool? Shared = null,
         bool? HasIssues = null,
         string? Tag = null,
-        string? Search = null,
         string? Sort = null,
         string? Dir = null,
         int? Page = null,
@@ -61,6 +62,11 @@ public static class ProjectSessionsEndpoints
         if (error is not null)
         {
             return error;
+        }
+
+        if (!string.IsNullOrWhiteSpace(q.Hash) && q.Waiting == true)
+        {
+            return Results.BadRequest("hash and waiting cannot be combined.");
         }
 
         string sort = (q.Sort ?? "created").ToLowerInvariant();
@@ -79,12 +85,22 @@ public static class ProjectSessionsEndpoints
         int pageSize = Math.Clamp(q.PageSize ?? DefaultPageSize, 1, MaxPageSize);
         bool desc = dir == "desc";
 
-        IQueryable<Session> query = db.Sessions.AsNoTracking().Where(s => s.ProjectId == projectId);
+        IQueryable<Session> query = db.Sessions.AsNoTracking().Where(s => s.ProjectId == projectId && s.Status != SessionStatus.Failed);
 
         if (!string.IsNullOrWhiteSpace(q.SceneId))
         {
             string sceneId = q.SceneId;
             query = query.Where(s => s.SceneId == sceneId);
+        }
+
+        if (!string.IsNullOrWhiteSpace(q.Hash))
+        {
+            string hash = q.Hash;
+            query = query.Where(s => s.SceneHash == hash);
+        }
+        else if (q.Waiting == true)
+        {
+            query = query.Where(s => !db.SceneRevisions.Any(r => r.ProjectId == s.ProjectId && r.SceneId == s.SceneId && r.Hash == s.SceneHash));
         }
 
         if (q.From is { } from)
@@ -109,11 +125,6 @@ public static class ProjectSessionsEndpoints
             query = query.Where(s => s.DurationSeconds <= max);
         }
 
-        if (q.Status is { } status)
-        {
-            query = query.Where(s => s.Status == status);
-        }
-
         if (q.Shared is { } shared)
         {
             query = query.Where(s => s.IsPublic == shared);
@@ -132,35 +143,15 @@ public static class ProjectSessionsEndpoints
             query = query.Where(s => s.Tags.Contains(tag));
         }
 
-        if (!string.IsNullOrWhiteSpace(q.Search))
-        {
-            string term = q.Search.Trim().ToLowerInvariant();
-            query = query.Where(s =>
-                (s.Label != null && s.Label.ToLower().Contains(term)) ||
-                (s.BuildVersion != null && s.BuildVersion.ToLower().Contains(term)) ||
-                (s.Platform != null && s.Platform.ToLower().Contains(term)) ||
-                (s.UnityVersion != null && s.UnityVersion.ToLower().Contains(term)) ||
-                s.Tags.Contains(term) ||
-                db.Scenes.Any(sc => sc.ProjectId == s.ProjectId && sc.SceneId == s.SceneId &&
-                    ((sc.DisplayName != null && sc.DisplayName.ToLower().Contains(term)) ||
-                     (sc.UnityName != null && sc.UnityName.ToLower().Contains(term)))));
-        }
-
         int total = await query.CountAsync();
 
         IOrderedQueryable<Session> ordered = sort switch
         {
             "duration" => desc ? query.OrderByDescending(s => s.DurationSeconds) : query.OrderBy(s => s.DurationSeconds),
-            "status" => desc ? query.OrderByDescending(s => s.Status) : query.OrderBy(s => s.Status),
             "warnings" => desc ? query.OrderByDescending(s => s.WarningLogCount) : query.OrderBy(s => s.WarningLogCount),
             "errors" => desc ? query.OrderByDescending(s => s.ErrorLogCount) : query.OrderBy(s => s.ErrorLogCount),
             "label" => desc ? query.OrderByDescending(s => s.Label) : query.OrderBy(s => s.Label),
             "build" => desc ? query.OrderByDescending(s => s.BuildVersion) : query.OrderBy(s => s.BuildVersion),
-            "scene" => desc
-                ? query.OrderByDescending(s => db.Scenes.Where(sc => sc.ProjectId == s.ProjectId && sc.SceneId == s.SceneId)
-                    .Select(sc => sc.DisplayName ?? sc.UnityName ?? sc.SceneId).FirstOrDefault() ?? s.SceneId)
-                : query.OrderBy(s => db.Scenes.Where(sc => sc.ProjectId == s.ProjectId && sc.SceneId == s.SceneId)
-                    .Select(sc => sc.DisplayName ?? sc.UnityName ?? sc.SceneId).FirstOrDefault() ?? s.SceneId),
             _ => desc ? query.OrderByDescending(s => s.CreatedAtUtc) : query.OrderBy(s => s.CreatedAtUtc),
         };
 

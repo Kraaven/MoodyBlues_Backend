@@ -129,7 +129,7 @@ public class Phase7Tests : IDisposable
     private static List<Guid> Ids(ProjectSessionPage page) => page.Items.Select(i => i.Id).ToList();
 
     [Fact]
-    public async Task ProjectSessions_ListsEverythingNewestFirst_WithSceneNamesAndMetadata()
+    public async Task ProjectSessions_ListsEverythingButFailedNewestFirst_WithSceneNamesAndMetadata()
     {
         (User owner, Project project, List<Session> s) = await SeedRecordingsAsync();
         _f.Db.Notes.Add(new Note { Id = Guid.NewGuid(), SessionId = s[0].Id, AuthorUserId = owner.Id, Text = "x", CreatedAtUtc = Now, UpdatedAtUtc = Now });
@@ -137,9 +137,9 @@ public class Phase7Tests : IDisposable
 
         var page = Body<ProjectSessionPage>(await ListAsync(project, owner));
 
-        Assert.Equal(4, page.Total);
+        Assert.Equal(3, page.Total);
         Assert.Equal(1, page.Page);
-        Assert.Equal(new[] { s[3].Id, s[2].Id, s[1].Id, s[0].Id }, Ids(page));
+        Assert.Equal(new[] { s[3].Id, s[1].Id, s[0].Id }, Ids(page));
         ProjectSessionItem boss = page.Items.Single(i => i.Id == s[0].Id);
         Assert.Equal("Forest", boss.SceneName);
         Assert.Equal("Desert", page.Items.Single(i => i.Id == s[1].Id).SceneName);
@@ -159,20 +159,54 @@ public class Phase7Tests : IDisposable
         async Task<List<Guid>> Run(ProjectSessionsEndpoints.Query q) => Ids(Body<ProjectSessionPage>(await ListAsync(project, owner, q)));
 
         Assert.Equal(new[] { s[3].Id, s[1].Id }, await Run(new(SceneId: "scene2")));
-        Assert.Equal(new[] { s[3].Id, s[2].Id }, await Run(new(From: Now.AddDays(-1.5))));
+        Assert.Equal(new[] { s[3].Id }, await Run(new(From: Now.AddDays(-1.5))));
         Assert.Equal(new[] { s[1].Id, s[0].Id }, await Run(new(To: Now.AddDays(-1.5))));
         Assert.Equal(new[] { s[1].Id }, await Run(new(MinDurationSec: 100)));
-        Assert.Equal(new[] { s[3].Id, s[2].Id, s[0].Id }, await Run(new(MaxDurationSec: 60)));
-        Assert.Equal(new[] { s[2].Id }, await Run(new(Status: SessionStatus.Failed)));
+        Assert.Equal(new[] { s[3].Id, s[0].Id }, await Run(new(MaxDurationSec: 60)));
         Assert.Equal(new[] { s[1].Id }, await Run(new(Shared: true)));
         Assert.Equal(new[] { s[1].Id, s[0].Id }, await Run(new(HasIssues: true)));
-        Assert.Equal(new[] { s[3].Id, s[2].Id }, await Run(new(HasIssues: false)));
+        Assert.Equal(new[] { s[3].Id }, await Run(new(HasIssues: false)));
         Assert.Equal(new[] { s[0].Id }, await Run(new(Tag: " BOSS ")));
-        Assert.Equal(new[] { s[0].Id }, await Run(new(Search: "boss fight")));
-        Assert.Equal(new[] { s[1].Id }, await Run(new(Search: "1.3")));
-        Assert.Equal(new[] { s[3].Id, s[1].Id }, await Run(new(Search: "desert")));
-        Assert.Equal(new[] { s[2].Id, s[0].Id }, await Run(new(SceneId: "scene1")));
+        Assert.Equal(new[] { s[0].Id }, await Run(new(SceneId: "scene1")));
         Assert.Empty(await Run(new(SceneId: "scene1", Shared: true)));
+    }
+
+    [Fact]
+    public async Task ProjectSessions_HashAndWaitingFilters()
+    {
+        (User owner, Project project) = await OwnerWithProjectAsync();
+        string other = new('b', 64);
+        string pending = new('c', 64);
+        await IngestEndpointsTests.SeedRevisionAsync(_f.Db, project.Id, "scene1", Hash);
+        await IngestEndpointsTests.SeedRevisionAsync(_f.Db, project.Id, "scene1", other);
+        Session a = await _f.AddSessionAsync(project.Id, SessionStatus.Ready, Now.AddDays(-3), "scene1", Hash);
+        Session b = await _f.AddSessionAsync(project.Id, SessionStatus.Ready, Now.AddDays(-2), "scene1", other);
+        Session c = await _f.AddSessionAsync(project.Id, SessionStatus.Ready, Now.AddDays(-1), "scene1", pending);
+        Session d = await _f.AddSessionAsync(project.Id, SessionStatus.Recording, Now, "scene1", pending);
+
+        async Task<List<Guid>> Run(ProjectSessionsEndpoints.Query q) => Ids(Body<ProjectSessionPage>(await ListAsync(project, owner, q)));
+
+        Assert.Equal(new[] { a.Id }, await Run(new(Hash: Hash)));
+        Assert.Equal(new[] { b.Id }, await Run(new(Hash: other)));
+        Assert.Equal(new[] { d.Id, c.Id }, await Run(new(Waiting: true)));
+        Assert.Equal(new[] { d.Id, c.Id, b.Id, a.Id }, await Run(new(Waiting: false)));
+        Assert.Equal(new[] { d.Id, c.Id }, await Run(new(Hash: pending)));
+        Assert.Empty(await Run(new(Hash: "nope")));
+        Assert.Equal(400, await Phase6Fixture.StatusAsync(await ListAsync(project, owner, new(Hash: Hash, Waiting: true))));
+        Assert.Equal(200, await Phase6Fixture.StatusAsync(await ListAsync(project, owner, new(Hash: Hash, Waiting: false))));
+    }
+
+    [Fact]
+    public async Task ProjectSessions_NeverListsFailedRecordings()
+    {
+        (User owner, Project project) = await OwnerWithProjectAsync();
+        Session ready = await _f.AddSessionAsync(project.Id, SessionStatus.Ready, Now.AddDays(-2));
+        await _f.AddSessionAsync(project.Id, SessionStatus.Failed, Now.AddDays(-1));
+
+        var page = Body<ProjectSessionPage>(await ListAsync(project, owner, new(Waiting: true)));
+        Assert.Equal(1, page.Total);
+        Assert.Equal(new[] { ready.Id }, Ids(page));
+        Assert.Equal(1, Body<ProjectSessionPage>(await ListAsync(project, owner, new(Hash: Hash))).Total);
     }
 
     [Fact]
@@ -181,15 +215,14 @@ public class Phase7Tests : IDisposable
         (User owner, Project project, List<Session> s) = await SeedRecordingsAsync();
 
         var byDuration = Body<ProjectSessionPage>(await ListAsync(project, owner, new(Sort: "duration", Dir: "asc")));
-        Assert.Equal(new[] { s[2].Id, s[3].Id, s[0].Id, s[1].Id }, Ids(byDuration));
+        Assert.Equal(new[] { s[3].Id, s[0].Id, s[1].Id }, Ids(byDuration));
 
-        var byScene = Body<ProjectSessionPage>(await ListAsync(project, owner, new(Sort: "scene", Dir: "asc")));
-        Assert.Equal("Desert", byScene.Items[0].SceneName);
-        Assert.Equal("Forest", byScene.Items[^1].SceneName);
+        Assert.Equal(400, await Phase6Fixture.StatusAsync(await ListAsync(project, owner, new(Sort: "scene"))));
+        Assert.Equal(400, await Phase6Fixture.StatusAsync(await ListAsync(project, owner, new(Sort: "status"))));
 
-        var second = Body<ProjectSessionPage>(await ListAsync(project, owner, new(PageSize: 3, Page: 2)));
-        Assert.Equal(4, second.Total);
-        Assert.Equal(3, second.PageSize);
+        var second = Body<ProjectSessionPage>(await ListAsync(project, owner, new(PageSize: 2, Page: 2)));
+        Assert.Equal(3, second.Total);
+        Assert.Equal(2, second.PageSize);
         Assert.Equal(2, second.Page);
         Assert.Equal(new[] { s[0].Id }, Ids(second));
 
@@ -209,7 +242,7 @@ public class Phase7Tests : IDisposable
         Assert.Equal(404, await Phase6Fixture.StatusAsync(await ListAsync(project, stranger)));
         Assert.Equal(404, await Phase6Fixture.StatusAsync(await ProjectSessionsEndpoints.BulkDeleteAsync(
             project.Id, new BulkDeleteSessionsRequest([Guid.NewGuid()]), TestPrincipal.For(stranger.Id), _f.Db, _f.Paths)));
-        Assert.Equal(4, Body<ProjectSessionPage>(await ListAsync(project, owner)).Total);
+        Assert.Equal(3, Body<ProjectSessionPage>(await ListAsync(project, owner)).Total);
     }
 
     [Fact]
